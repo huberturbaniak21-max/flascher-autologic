@@ -1,5 +1,5 @@
 #define AppName "AUTO_LOGIC MS4X"
-#define AppVersion "0.1.0"
+#define AppVersion "0.2.0"
 #define AppExeName "AUTO_LOGIC_MS4X.exe"
 
 [Setup]
