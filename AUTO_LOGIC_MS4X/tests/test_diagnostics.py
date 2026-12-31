@@ -35,6 +35,22 @@ def test_report_saves_history_as_explicit_offline_json(tmp_path):
     assert report["snapshots"][1]["dtcs"] == []
 
 
+def test_history_rows_show_newest_snapshot_and_empty_dtc_reads():
+    history = DiagnosticHistory()
+    adapter = SimulatorAdapter(EcuType.MS42)
+    history.capture(adapter)
+    adapter.clear_dtcs()
+    history.capture(adapter)
+
+    rows = history.history_rows()
+
+    assert rows[0]["description"] == "Brak kodów błędów"
+    assert rows[0]["ecu_type"] == "MS42"
+    assert rows[0]["source"] == "SIMULATOR"
+    assert rows[1]["code"] == "SIM-DTC-001"
+    assert rows[2]["code"] == "SIM-DTC-002"
+
+
 def test_empty_diagnostic_history_cannot_be_exported(tmp_path):
     history = DiagnosticHistory()
 
