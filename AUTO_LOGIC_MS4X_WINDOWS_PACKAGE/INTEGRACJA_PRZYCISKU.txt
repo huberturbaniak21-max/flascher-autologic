@@ -1,0 +1,44 @@
+INTEGRACJA PRZYCISKU AKTUALIZACJI W app.py
+
+1. Dodaj importy:
+from autologic_ms4x.updater import check_and_download, launch_installer, latest_release
+from importlib.metadata import version as package_version, PackageNotFoundError
+
+2. W _logger_tab(), po przycisku clear, dodaj:
+update_button = QPushButton("Sprawdź aktualizacje")
+update_button.clicked.connect(self.check_updates)
+controls.addWidget(update_button)
+
+3. Dodaj metodę do klasy MainWindow:
+
+def check_updates(self):
+    try:
+        current = package_version("auto-logic-ms4x")
+    except PackageNotFoundError:
+        current = "0.1.0"
+    try:
+        release = latest_release()
+        latest = str(release.get("tag_name", "")).lstrip("v")
+        has_installer = any(a.get("name") == "AUTO_LOGIC_MS4X_Setup.exe"
+                            for a in release.get("assets", []))
+        if not latest or not has_installer:
+            QMessageBox.information(self, "Aktualizacje",
+                                    "Nie znaleziono instalatora w GitHub Releases.")
+            return
+        if latest == current:
+            QMessageBox.information(self, "Aktualizacje",
+                                    f"Masz aktualną wersję {current}.")
+            return
+        answer = QMessageBox.question(
+            self, "Dostępna aktualizacja",
+            f"Dostępna jest wersja {latest}. Zainstalować ją teraz?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer == QMessageBox.Yes:
+            _, installer_path = check_and_download()
+            launch_installer(installer_path)
+            QApplication.quit()
+    except Exception as exc:
+        QMessageBox.warning(self, "Aktualizacja",
+                            f"Nie udało się sprawdzić lub pobrać aktualizacji:\n{exc}")
+
+UWAGA: przycisk wymaga powyższych importów i pliku updater.py.
