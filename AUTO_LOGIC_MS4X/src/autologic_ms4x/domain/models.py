@@ -16,6 +16,7 @@ class Parameter:
     unit: str
     value: float
     timestamp: datetime
+    source: str = "SIMULATOR"
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,29 @@ class Dtc:
 
 
 @dataclass(frozen=True)
+class EcuIdentity:
+    ecu_type: EcuType
+    hardware_number: str | None = None
+    software_number: str | None = None
+    software_version: str | None = None
+    source: str = "SIMULATOR"
+    note: str = "Brak danych rzeczywistego ECU w trybie symulacji."
+
+
+@dataclass(frozen=True)
 class Adaptation:
     key: str
     label: str
     ecu_types: tuple[EcuType, ...]
     verified: bool = False
     description: str = ""
+    prerequisites: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FeatureSupport:
+    key: str
+    label: str
+    ecu_type: EcuType
+    status: str
+    evidence: str

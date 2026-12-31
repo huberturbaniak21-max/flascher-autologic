@@ -1,9 +1,21 @@
 from abc import ABC, abstractmethod
-from autologic_ms4x.domain.models import Dtc, EcuType, Parameter
+
+from autologic_ms4x.domain.models import (
+    Adaptation,
+    Dtc,
+    EcuIdentity,
+    EcuType,
+    FeatureSupport,
+    Parameter,
+)
 
 
 class EcuAdapter(ABC):
-    """Contract for a future, ECU-specific transport implementation."""
+    """Safe boundary for ECU data providers.
+
+    This project currently ships only a simulator. A future real adapter must
+    implement and document each ECU-specific operation before it is exposed.
+    """
 
     @property
     @abstractmethod
@@ -21,6 +33,22 @@ class EcuAdapter(ABC):
 
     @abstractmethod
     def read_dtcs(self) -> list[Dtc]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def read_identity(self) -> EcuIdentity:
+        raise NotImplementedError
+
+    @abstractmethod
+    def read_io_status(self) -> dict[str, str] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_adaptations(self) -> list[Adaptation]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_feature_support(self) -> list[FeatureSupport]:
         raise NotImplementedError
 
     def clear_dtcs(self) -> None:
