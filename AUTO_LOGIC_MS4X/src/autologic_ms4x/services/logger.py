@@ -1,5 +1,4 @@
 import csv
-from datetime import datetime
 from pathlib import Path
 
 from autologic_ms4x.domain.models import Parameter
@@ -30,7 +29,7 @@ class ParameterLogger:
             return
 
         row: dict[str, str | float] = {
-            "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "timestamp": chosen[0].timestamp.isoformat(timespec="milliseconds"),
             "ecu_type": ecu_type,
             "source": "SIMULATOR",
         }
