@@ -53,6 +53,31 @@ class DiagnosticHistory:
     def clear(self) -> None:
         self.snapshots.clear()
 
+    def history_rows(self) -> list[dict[str, str]]:
+        """Return a newest-first, display-ready history of every DTC snapshot."""
+        rows: list[dict[str, str]] = []
+        for snapshot in reversed(self.snapshots):
+            dtcs = snapshot["dtcs"] or [
+                {
+                    "code": "—",
+                    "description": "Brak kodów błędów",
+                    "status": "Brak",
+                    "source": snapshot["source"],
+                }
+            ]
+            for dtc in dtcs:
+                rows.append(
+                    {
+                        "captured_at": snapshot["captured_at"],
+                        "ecu_type": snapshot["ecu_type"],
+                        "code": dtc["code"],
+                        "description": dtc["description"],
+                        "status": dtc["status"],
+                        "source": dtc["source"],
+                    }
+                )
+        return rows
+
     def export_json(self, path: str | Path) -> None:
         if not self.snapshots:
             raise ValueError("Brak odczytów diagnostycznych do zapisania.")
