@@ -39,6 +39,16 @@ def test_logger_records_only_selected_channels_and_exports_csv(tmp_path):
     assert "sim_02" not in content
 
 
+def test_logger_uses_parameter_sample_timestamp():
+    logger = ParameterLogger()
+    timestamp = datetime(2026, 12, 31, 12, 34, 56, 789000, tzinfo=timezone.utc)
+    item = Parameter("sim_01", "Kanał sim_01", "j.u.", 4, timestamp)
+
+    logger.capture([item], {"sim_01"}, "MS42", recording=True)
+
+    assert logger.rows[0]["timestamp"] == timestamp.isoformat(timespec="milliseconds")
+
+
 def test_logger_refuses_to_export_empty_session(tmp_path):
     logger = ParameterLogger()
     try:
