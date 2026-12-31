@@ -67,7 +67,7 @@ class MainWindow(QMainWindow):
         self.ecu_selector.blockSignals(True)
         self.ecu_selector.setCurrentIndex(1)
         self.ecu_selector.blockSignals(False)
-        self.ecu_selector.currentIndexChanged.connect(self.change_ecu)
+        self.ecu_selector.currentIndexChanged.connect(lambda _index: self.change_ecu())
         selector_row.addWidget(self.ecu_selector)
         selector_row.addStretch()
         mode = QLabel("Interfejsy DS2/K-line i K+DCAN: niezaimplementowane")
@@ -185,8 +185,17 @@ class MainWindow(QMainWindow):
         self.io_status = QLabel("Statusy wejść/wyjść: niedostępne — brak zweryfikowanego mapowania.")
         self.io_status.setWordWrap(True)
         layout.addWidget(self.io_status)
-        self.diagnostic_history_label = QLabel("Historia odczytów: 0")
+        self.diagnostic_history_label = QLabel("Historia odczytów DTC: 0")
         layout.addWidget(self.diagnostic_history_label)
+        self.diagnostic_history_table = QTableWidget(0, 6)
+        self.diagnostic_history_table.setHorizontalHeaderLabels(
+            ["Czas odczytu", "Profil", "Kod", "Opis", "Status", "Źródło"]
+        )
+        self.diagnostic_history_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+        self.diagnostic_history_table.verticalHeader().setVisible(False)
+        layout.addWidget(self.diagnostic_history_table, 1)
         return page
 
     def _adaptations_tab(self):
@@ -260,17 +269,17 @@ class MainWindow(QMainWindow):
 
     def refresh_diagnostics(self):
         snapshot = self.diagnostic_history.capture(self.adapter)
-        identity = self.adapter.read_identity()
         self.identity_ecu.setText(self.adapter.ecu_type.value + " — symulator")
-        self.identity_hw.setText(identity.hardware_number or "Niedostępny w symulatorze")
-        self.identity_sw.setText(identity.software_number or "Niedostępny w symulatorze")
-        self.identity_version.setText(identity.software_version or "Niedostępna w symulatorze")
-        self.identity_note.setText(identity.note)
+        identity = snapshot["identity"]
+        self.identity_hw.setText(identity["hardware_number"] or "Niedostępny w symulatorze")
+        self.identity_sw.setText(identity["software_number"] or "Niedostępny w symulatorze")
+        self.identity_version.setText(identity["software_version"] or "Niedostępna w symulatorze")
+        self.identity_note.setText(identity["note"])
 
-        dtcs = self.adapter.read_dtcs()
+        dtcs = snapshot["dtcs"]
         self.dtc_table.setRowCount(len(dtcs))
         for row, dtc in enumerate(dtcs):
-            values = (dtc.code, dtc.description, dtc.status, dtc.source)
+            values = (dtc["code"], dtc["description"], dtc["status"], dtc["source"])
             for column, value in enumerate(values):
                 self.dtc_table.setItem(row, column, QTableWidgetItem(value))
 
@@ -279,7 +288,22 @@ class MainWindow(QMainWindow):
             self.io_status.setText("Statusy wejść/wyjść: " + ", ".join(f"{key}: {value}" for key, value in io_status.items()))
         else:
             self.io_status.setText("Statusy wejść/wyjść: niedostępne — brak zweryfikowanego mapowania.")
-        self.diagnostic_history_label.setText(f"Historia odczytów: {len(self.diagnostic_history.snapshots)}")
+        history_rows = self.diagnostic_history.history_rows()
+        self.diagnostic_history_label.setText(
+            f"Historia odczytów DTC: {len(self.diagnostic_history.snapshots)}"
+        )
+        self.diagnostic_history_table.setRowCount(len(history_rows))
+        for row, entry in enumerate(history_rows):
+            values = (
+                entry["captured_at"],
+                entry["ecu_type"],
+                entry["code"],
+                entry["description"],
+                entry["status"],
+                entry["source"],
+            )
+            for column, value in enumerate(values):
+                self.diagnostic_history_table.setItem(row, column, QTableWidgetItem(value))
 
     def refresh_support(self):
         supports = self.adapter.list_feature_support()
