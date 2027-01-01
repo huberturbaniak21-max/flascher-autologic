@@ -1,5 +1,7 @@
 #define AppName "AUTO_LOGIC MS4X"
-#define AppVersion "0.2.0"
+#ifndef AppVersion
+  #define AppVersion "0.4.0"
+#endif
 #define AppExeName "AUTO_LOGIC_MS4X.exe"
 
 [Setup]
@@ -7,7 +9,7 @@ AppId={{B1A8B92D-4D0A-4E72-9B9E-6F7D0E4A4C21}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=Auto_Logic
-DefaultDirName={autopf}\AUTO_LOGIC MS4X
+DefaultDirName={localappdata}\Programs\AUTO_LOGIC MS4X
 DefaultGroupName=AUTO_LOGIC MS4X
 OutputDir=..\installer-output
 OutputBaseFilename=AUTO_LOGIC_MS4X_Setup
@@ -15,11 +17,11 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Files]
-Source: "..\dist\AUTO_LOGIC_MS4X.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\AUTO_LOGIC_MS4X\dist\AUTO_LOGIC_MS4X.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]
 Name: "desktopicon"; Description: "Utwórz skrót na pulpicie"; GroupDescription: "Dodatkowe skróty:"

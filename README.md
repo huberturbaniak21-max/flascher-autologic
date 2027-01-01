@@ -1,17 +1,7 @@
-# flascher-autologic
+# AUTO_LOGIC MS4X
 
-AUTO_LOGIC MS4X — osobny prototyp desktopowy do pracy offline nad loggerem i diagnostyką sterowników BMW MS42/MS43.
+Windows workbench for BMW Siemens MS42/MS43. It includes a real-time DS2/K-line logger driven by a user-selected TunerPro ADX, CSV logging and graphing, XDF-backed local BIN Quick Mods, BIN/XDF matching checks, and offline simulation.
 
-## Zakres bieżącej wersji
+The app does not flash, clear ECU codes, or reset adaptations. DTC and service actions open the official MS4X Flasher. Quick Mods only creates a separate local BIN copy and change report.
 
-Projekt uruchamia się wyłącznie w trybie symulacji. Zawiera:
-
-- syntetyczne kanały do podglądu, wykresów i eksportu CSV;
-- wybór profilu symulacji MS42 albo MS43;
-- syntetyczne wpisy SIM-DTC, historię odczytów i eksport raportu JSON;
-- tabelę stanu weryfikacji funkcji osobno dla wybranego ECU;
-- testy offline dla symulatora, loggera i raportu diagnostycznego.
-
-Nie zawiera połączenia z pojazdem, protokołu DS2/K-line ani K+DCAN. Nie wysyła poleceń do ECU. Rzeczywiste parametry, kody DTC, identyfikacja i adaptacje nie są zgadywane.
-
-Instrukcje uruchomienia i ograniczenia są w [`AUTO_LOGIC_MS4X/README.md`](AUTO_LOGIC_MS4X/README.md). Specyfikacja funkcjonalna jest w [`AUTO_LOGIC_MS4X/docs/WYMAGANIA_FUNKCJONALNE.md`](AUTO_LOGIC_MS4X/docs/WYMAGANIA_FUNKCJONALNE.md).
+Start here: [`AUTO_LOGIC_MS4X/README.md`](AUTO_LOGIC_MS4X/README.md). On Windows, double-click [`AUTO_LOGIC_MS4X/RUN_AUTO_LOGIC_MS4X.bat`](AUTO_LOGIC_MS4X/RUN_AUTO_LOGIC_MS4X.bat) after installing the dependencies once. Release tags automatically build an installer; see [`AUTO_LOGIC_MS4X/docs/RELEASES.md`](AUTO_LOGIC_MS4X/docs/RELEASES.md).
