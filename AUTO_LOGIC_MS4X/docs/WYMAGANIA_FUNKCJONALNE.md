@@ -1,51 +1,57 @@
 # Wymagania funkcjonalne AUTO_LOGIC MS4X
 
-## Zakres
+## Zakres działania
 
-Program docelowo ma obsługiwać logger parametrów ECU, diagnostykę oraz adaptacje i funkcje serwisowe dla MS42 i MS43. Dostępność każdej funkcji musi zostać potwierdzona osobno dla obu rodzin.
+AUTO_LOGIC samo identyfikuje MS42/MS43 i czyta BIN przez port COM FTDI/K+DCAN. Odczyt nie wymaga uruchamiania MS4X Flasher. Aplikacja nie wysyła komend zapisu, programowania, kasowania pamięci ECU ani seed/key.
+
+## Odczyt ECU
+
+- Auto wykrywanie portu COM i preferowanie interfejsu FTDI/K+DCAN.
+- Identyfikacja DS2: IDENT `0x00`, hardware reference `0x0D`, odczyt wskazanego identyfikatora przez `0x06`.
+- Walidacja echa kabla, adresu ECU, długości i XOR każdej ramki.
+- Pełny obraz BIN 512 KiB z osobną, udokumentowaną mapą MS42 i MS43; luki obrazu są wypełniane `FF`.
+- Automatyczny zapis BIN oraz raportu JSON z identyfikacją, liczbą bajtów i SHA-256.
+- Wykrycie OSID MS43 z dokładnego pola wersji w obrazie. Wybór XDF dopiero po dopasowaniu do OSID.
 
 ## Logger
 
-- Odczyt parametrów w czasie rzeczywistym, tabela, wykresy i eksport sesji CSV.
-- Wybór kanałów oraz wartości bieżące, minimalne i maksymalne.
-- Obsługa sesji pomiarowej podczas jazdy próbnej.
-- Nazwy parametrów, jednostki, mapowanie do ECU i obsługiwane rodziny wymagają źródła potwierdzenia.
+- Wczytanie ADX i wykonanie jego makr connect, monitor i disconnect przez port K-line.
+- Dekodowanie wartości, jednostek, konwersji, lookup tables i bitmask z załadowanej definicji.
+- Wybór kanałów, podgląd wartości bieżących/min/max, wykres i CSV.
+- Wymagany patch w ECU jest wskazywany przez dokumentację wybranego ADX; aplikacja nie zakłada, że logger rozszerzony działa na fabrycznym software.
 
-## Diagnostyka
+## Quick Mods i BIN
 
-- Odczyt i kasowanie DTC z opisem i statusem, w zakresie potwierdzonym dla danego ECU.
-- Podgląd potwierdzonych parametrów bieżących, identyfikacji ECU, numerów HW/SW i wersji oprogramowania.
-- Statusy wejść/wyjść tylko wtedy, gdy sterownik rzeczywiście udostępnia potwierdzone dane.
-- DS2/K-line i K+DCAN muszą być przypisane do konkretnych możliwości ECU.
-- Historia odczytów i eksport raportu diagnostycznego.
+- Po pełnym odczycie MS43 aplikacja rozpoznaje wersję i ładuje dokładny, dołączony XDF.
+- Dla MS42 XDF ładuje się ręcznie, jeśli użytkownik potwierdzi zgodność wersji.
+- Aplikacja wyświetla `c_conf_*` i opcje wyłącznie wtedy, gdy definicja XDF je zawiera.
+- Adres i typ pola pochodzą z XDF; zmiana jest odrzucana przy błędnym rozmiarze BIN albo nieobsługiwanym równaniu XDF.
+- Eksport tworzy nowy plik BIN i raport JSON zmian. Plik źródłowy pozostaje nietknięty.
+- Quick Mods nie wgrywa pliku do ECU.
 
-## Adaptacje i funkcje serwisowe
+## Diagnostyka i adaptacje
 
-- Odczyt dostępnych adaptacji oraz reset i wykonanie tylko potwierdzonych procedur.
-- Przepustnica, bieg jałowy, przepływomierz, sondy lambda i pozostałe funkcje wymagają osobnego potwierdzenia MS42/MS43.
-- Przed działaniem pokazywane są potwierdzone warunki wstępne.
+- Odczyt/kasowanie DTC i reset adaptacji są dostępne przez opcjonalne otwarcie MS4X Flasher.
+- AUTO_LOGIC nie wysyła własnych komend DTC ani procedur adaptacji bez sprawdzonego mapowania.
+- Kasowanie DTC i reset adaptacji zmieniają stan ECU i wymagają osobnej decyzji użytkownika.
+- Statusy I/O nie są deklarowane bez mapowania dla konkretnego ECU i software.
 
 ## Rejestr weryfikacji
 
 | Obszar | MS42 | MS43 | Stan tej wersji |
 |---|---|---|---|
-| Logger parametrów | Brak potwierdzonego mapowania | Brak potwierdzonego mapowania | Wyłącznie syntetyczne kanały |
-| Odczyt DTC | Niezweryfikowany | Niezweryfikowany | Wyłącznie wpisy `SIM-DTC-*` |
-| Kasowanie DTC | Niezweryfikowane | Niezweryfikowane | Czyści dane symulatora, nie ECU |
-| Identyfikacja HW/SW | Niezweryfikowana | Niezweryfikowana | Brak danych rzeczywistych |
-| Statusy wejść/wyjść | Niezweryfikowane | Niezweryfikowane | Niedostępne |
-| DS2/K-line | Niezaimplementowane | Niezaimplementowane | Brak transportu |
-| K+DCAN | Niezaimplementowane | Niezaimplementowane | Brak transportu |
-| Adaptacje | Brak potwierdzonych procedur | Brak potwierdzonych procedur | Zablokowane |
+| DS2 IDENT / read | Mapa protokołu i pamięci z implementacji DS2 | Mapa protokołu i pamięci z implementacji DS2 | Offline mock dla obu; live odczyt MS43 potwierdzony |
+| Pełny BIN | 512 KiB; live nie testowany | 512 KiB | Live MS43: 507 904 B z ECU, obraz 524 288 B |
+| OSID/XDF | XDF MS42 0110C6 do ręcznego wyboru | XDF wybierany po sześciu bajtach pola `0x70042` | Live odczyt potwierdził MS43 430069 i dopasował oficjalny XDF |
+| Logger ADX/DS2 | Wymaga pasującego ADX; extended ADX wymaga patcha | Wymaga pasującego ADX; extended ADX wymaga patcha | Testy offline; test live zależy od zgodnego ADX użytkownika |
+| Odczyt/kasowanie DTC | MS4X Flasher | MS4X Flasher | Funkcja zewnętrzna; nie zmienia transportu BIN |
+| Adaptacje | MS4X Flasher | MS4X Flasher | Funkcja zewnętrzna; nie uruchamia się automatycznie |
+| Zapis BIN do ECU | Nieobsługiwany | Nieobsługiwany | Brak komend zapisu |
 
-## Zasady bezpieczeństwa i testów
+## Zasady źródeł i testów
 
-1. Nie dodawać zgadywanych parametrów, komend ani procedur.
-2. Najpierw utrzymywać tryb symulacji i testy offline.
-3. Testy diagnostyki, adaptacji i zapisu ECU prowadzić osobno.
-4. Operacje zmieniające stan lub dane ECU wymagają wyraźnej zgody użytkownika.
-5. Brak źródła potwierdzenia oznacza, że funkcja pozostaje niezweryfikowana i nie może wysłać komendy.
-
-## Zakres bieżących testów offline
-
-Testy sprawdzają rozdzielenie profili MS42/MS43 w symulatorze, oznaczenie danych syntetycznych, blokadę niezweryfikowanych adaptacji, wybór parametrów, statystyki, eksport CSV i zapis raportu diagnostycznego JSON. Nie testują i nie wykonują komunikacji z pojazdem.
+1. Nie wpisywać adresów, ramek ani opcji, których nie zawiera zweryfikowany plik źródłowy.
+2. Testy parserów, XDF, BIN i protokołu prowadzić bez samochodu.
+3. Testy odczytu ECU, DTC, adaptacji i zapisu ECU prowadzić oddzielnie.
+4. Operacje zmieniające stan ECU wymagają wyraźnej zgody użytkownika.
+5. Pliki użytkownika `.bin`, `.xdf` i `.adx` nie powinny trafiać do repozytorium projektu.

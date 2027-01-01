@@ -1,22 +1,36 @@
 # AUTO_LOGIC MS4X
 
-Desktopowy prototyp loggera i diagnostyki dla BMW MS42/MS43. Bieżące wydanie działa tylko offline w trybie symulacji.
+Samodzielna aplikacja Windows dla BMW MS42/MS43. Identyfikuje ECU i wykonuje pełny odczyt BIN bezpośrednio przez FTDI/K+DCAN i DS2; nie uruchamia zewnętrznego programu do odczytu.
 
-## Co działa w symulatorze
+## Funkcje
 
-- przełączanie profilu symulacji MS42/MS43;
-- wybór syntetycznych kanałów i podgląd wartości bieżących, minimalnych i maksymalnych;
-- wykres wybranych kanałów oraz zapis sesji do CSV;
-- odczyt demonstracyjnych wpisów `SIM-DTC-*`, ich czyszczenie w pamięci symulatora oraz historia odczytów;
-- zapis raportu historii diagnostycznej do JSON;
-- jawna tabela statusu obsługi każdej funkcji dla wybranego profilu ECU;
-- testy jednostkowe bez połączenia z samochodem.
+- Logger DS2/K-line korzysta z komend, kanałów, jednostek i skalowań z wczytanego pliku ADX.
+- Przycisk „Identyfikuj i odczytaj ECU” sam wykrywa MS42/MS43, odczytuje HW/SW i zapisuje pełny obraz 512 KiB oraz raport JSON.
+- Odczyt weryfikuje echo kabla, długość i XOR ramek. Nie implementuje komend zapisu, kasowania pamięci ani programowania ECU.
+- Logger wyświetla bieżące wartości, min/max, wykres kanałów oraz zapisuje wybrane kanały do CSV.
+- Po pełnym odczycie MS43 aplikacja rozpoznaje OSID z pola Softwareversion i sama ładuje zgodny XDF do Quick Mods.
+- Zakładka Quick Mods wykrywa przełączniki `c_conf_*` i ich dostępne wartości z dokładnie dopasowanego XDF.
+- Zmiany Quick Mods trafiają do nowego lokalnego pliku BIN, nigdy bezpośrednio do ECU. Raport zmian zawiera adres, stare i nowe wartości oraz hash pliku źródłowego.
+- Kontrola BIN pokazuje rozmiar, hash SHA-256 i zgodność rozmiaru z regionem z XDF.
+- DTC i reset adaptacji pozostają poza wbudowaną ścieżką odczytu. Przycisk narzędzi serwisowych może otworzyć oficjalny MS4X Flasher; identyfikacja i BIN read działają bez niego.
+- Osobny tryb testów offline używa jawnie oznaczonych danych syntetycznych.
 
-Wartości kanałów są danymi syntetycznymi. Nie odpowiadają parametrom BMW, nie są opisane jednostkami rzeczywistymi i nie stanowią mapowania MS42/MS43. Wpisy `SIM-DTC-*` nie są kodami błędów ECU.
+## Definicje z MS4X
 
-## Uruchomienie w Windows
+Pliki pobieraj z oficjalnych stron i wybieraj wersję zgodną z ECU:
+
+- [MS42 XDF](https://github.com/ms4x-net/ms42/tree/main/definitions) — opublikowana definicja dotyczy software 0110C6; repo zawiera osobne XDF dla 512 KB i 32 KB.
+- [MS43 XDF](https://github.com/ms4x-net/ms43/tree/main/definitions) — dobierz wersję OSID oraz definicję 512 KB albo 64 KB.
+- [ADX loggerów MS4X](https://www.ms4x.net/wiki/Logger_Definition_Files) — część loggerów rozszerzonych wymaga odpowiadającego patcha w ECU.
+- [Dokumentacja MS4X Flasher](https://www.ms4x.net/wiki/MS4X_Dev_Group_Flasher).
+
+AUTO_LOGIC nie pakuje firmware BIN ani plików ADX. Oficjalne XDF-y wspieranych wersji MS42/MS43 są dołączone; pozostałe definicje wczytuj jako własne pliki i dopasuj do wersji oprogramowania.
+
+## Uruchomienie źródeł w Windows
 
 Wymagany jest Python 3.11 lub nowszy.
+
+Po jednokrotnym przygotowaniu środowiska można później uruchamiać aplikację dwuklikiem w `RUN_AUTO_LOGIC_MS4X.bat`.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -26,19 +40,26 @@ pip install -e ".[dev]"
 auto-logic-ms4x
 ```
 
-Uruchom testy offline:
+Tryby połączenia wymagają kabla widocznego jako port COM. Do pełnego odczytu wybierz port FTDI/K+DCAN i kliknij „Identyfikuj i odczytaj ECU”. Logger ADX nadal wymaga własnego, zgodnego pliku i odpowiedniego patcha ECU.
+
+## Ważne ograniczenia
+
+- Wersje oprogramowania MS42/MS43 i rozmiary obrazów nie są zamienne. Zgodność rozmiaru BIN z XDF nie potwierdza jeszcze OSID.
+- Zakładka Quick Mods używa wyłącznie opisów i wartości z załadowanego XDF. Wymaga ręcznej kontroli konfiguracji samochodu.
+- Po modyfikacji pliku użyj MS4X Flasher do weryfikacji checksum. AUTO_LOGIC nie programuje ECU.
+- AUTO_LOGIC nie zapisuje danych do ECU. Kasowanie DTC i reset adaptacji nie są częścią wbudowanego trybu odczytu.
+- Kanały rozszerzonego loggera działają tylko wtedy, gdy dany ADX i wymagany patch pasują do ECU.
+
+## Dane binarne XDF
+
+Aplikacja zawiera oficjalne pełne XDF-y MS43 430037/430055/430056/430064/430066/430069 oraz MS42 0110C6 z repozytoriów MS4X. Dołączona licencja GPL-3.0 i źródła są opisane w [dokumentacji źródeł](docs/ZRODLA_MS4X.md).
+
+## Instalator Windows
+
+Po utworzeniu tagu wersji, na przykład `v0.5.0`, GitHub Actions automatycznie buduje samodzielny program, instalator Windows i sumy SHA-256, a następnie publikuje je w GitHub Releases. Szczegóły procesu opisuje [instrukcja wydań](docs/RELEASES.md).
+
+## Testy offline
 
 ```powershell
 pytest
 ```
-
-## Granice obecnej wersji
-
-- Brak komunikacji z pojazdem i interfejsami DS2/K-line oraz K+DCAN.
-- Brak rzeczywistego odczytu parametrów, DTC, identyfikacji HW/SW i statusów wejść/wyjść.
-- Brak rzeczywistych adaptacji i operacji zapisu ECU.
-- Żadna procedura diagnostyczna ani adaptacyjna nie jest dostępna do czasu potwierdzenia jej dla konkretnego MS42 lub MS43.
-
-## Zasada dodawania obsługi ECU
-
-Nowa funkcja musi wskazywać MS42, MS43 albo obie rodziny oddzielnie. Jej parametry, komendy i procedury muszą mieć udokumentowane źródło potwierdzenia. Funkcje niezweryfikowane pozostają wyłączone. Operacje zmieniające stan ECU wymagają osobnego potwierdzenia użytkownika i testowania poza testami odczytu.

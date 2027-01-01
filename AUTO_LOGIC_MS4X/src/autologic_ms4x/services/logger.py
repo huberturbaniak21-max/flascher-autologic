@@ -31,7 +31,7 @@ class ParameterLogger:
         row: dict[str, str | float] = {
             "timestamp": chosen[0].timestamp.isoformat(timespec="milliseconds"),
             "ecu_type": ecu_type,
-            "source": "SIMULATOR",
+            "source": chosen[0].source,
         }
         row.update({item.key: item.value for item in chosen})
         self.rows.append(row)

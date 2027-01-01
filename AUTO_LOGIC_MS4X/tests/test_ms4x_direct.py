@@ -1,0 +1,148 @@
+from collections import deque
+
+import pytest
+
+from autologic_ms4x.services import ms4x_direct
+from autologic_ms4x.services.ms4x_direct import (
+    Ds2ProtocolError,
+    MS4xReadOnlySession,
+    _read_regions,
+    build_frame,
+    validate_frame,
+)
+from autologic_ms4x.services.official_definitions import detect_firmware_version
+from autologic_ms4x.services.official_definitions import bundled_xdf_path
+from autologic_ms4x.services.quickmods import QuickModsWorkspace
+
+
+class FakeSerial:
+    def __init__(self, *, port, baudrate, **_kwargs):
+        self.port = port
+        self.baudrate = baudrate
+        self.timeout = 0.05
+        self.is_open = True
+        self.dtr = False
+        self.rts = False
+        self.rx = deque()
+
+    def reset_input_buffer(self):
+        self.rx.clear()
+
+    def reset_output_buffer(self):
+        return None
+
+    def send_break(self, duration=0.025):
+        return None
+
+    def flush(self):
+        return None
+
+    def close(self):
+        self.is_open = False
+
+    def write(self, request):
+        payload = request[2:-1]
+        command = payload[0]
+        if command == 0x00:
+            data = b"7545150A43006900C600000000012345601234"
+            data = data.ljust(42, b" ")
+            response_payload = b"\xA0" + data
+        elif command == 0x0D:
+            response_payload = b"\xA0" + bytes(54) + bytes.fromhex("00 12 34")
+        elif command == 0x06:
+            address = int.from_bytes(payload[1:5], "big")
+            size = payload[5]
+            data = bytes((address + offset) & 0xFF for offset in range(size))
+            if address == 0x1234 and size == 8:
+                data = b"11143069"
+            response_payload = b"\xA0" + data
+        elif command == 0x91:
+            response_payload = b"\xA0"
+        else:
+            raise AssertionError(f"Unexpected command 0x{command:02X}")
+        response = build_frame(0x12, response_payload)
+        self.rx.extend(request + response)
+        return len(request)
+
+    def read(self, size):
+        out = bytearray()
+        while self.rx and len(out) < size:
+            out.append(self.rx.popleft())
+        return bytes(out)
+
+
+def test_ds2_frame_is_xor_checked_and_length_checked():
+    frame = build_frame(0x12, b"\x00")
+    assert frame == bytes.fromhex("12 04 00 16")
+    assert validate_frame(frame) == b"\x00"
+    with pytest.raises(Ds2ProtocolError, match="XOR"):
+        validate_frame(frame[:-1] + b"\x17")
+    with pytest.raises(Ds2ProtocolError, match="długość"):
+        validate_frame(frame + b"\x00")
+
+
+def test_read_regions_are_specific_to_ms42_and_ms43():
+    assert _read_regions("MS43") == (
+        (0x00000, 0x0C000, 0x00000),
+        (0x90000, 0x60000, 0x10000),
+        (0x70000, 0x10000, 0x70000),
+    )
+    assert _read_regions("MS42") == (
+        (0x00000, 0x0C000, 0x00000),
+        (0x11000, 0x2F000, 0x11000),
+        (0x48000, 0x08000, 0x48000),
+        (0x50000, 0x30000, 0x50000),
+    )
+
+
+def test_direct_session_identifies_and_reads_ms43_layout(monkeypatch):
+    monkeypatch.setattr(ms4x_direct.time, "sleep", lambda _delay: None)
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial, fast_init=False)
+    session.connect()
+    try:
+        identity = session.identify()
+        assert identity.ecu == "MS43"
+        assert identity.dispatch_id == "11143069"
+        assert identity.hardware_number == "7545150"
+
+        result = session.read_full(identity)
+        assert result.read_bytes == 0x7C000
+        assert len(result.image) == 0x80000
+        assert result.image[0] == 0
+        assert result.image[0x100] == 0
+        assert result.image[0xC000:0x10000] == b"\xFF" * 0x4000
+        assert result.image[0x10000] == 0
+        assert result.image[0x70000] == 0
+    finally:
+        session.close()
+
+
+def test_read_only_transport_rejects_programming_commands():
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial, fast_init=False)
+    with pytest.raises(ValueError, match="nieodczytową"):
+        session._request(bytes.fromhex("07 06 00 00 00 00"))
+
+
+def test_ms43_version_matches_official_xdf_version_field():
+    image = bytearray(b"\xFF" * 0x80000)
+    image[0x70042:0x70048] = b"430069"
+    assert detect_firmware_version("MS43", bytes(image)) == "430069"
+    assert detect_firmware_version("MS42", bytes(image)) is None
+    image[0x70042:0x70048] = b"ABCDEF"
+    assert detect_firmware_version("MS43", bytes(image)) is None
+
+
+def test_bundled_ms43_430069_xdf_loads_with_expected_quick_mods(tmp_path):
+    image = bytearray(b"\xFF" * 0x80000)
+    image[0x70042:0x70048] = b"430069"
+    bin_path = tmp_path / "ms43-430069.bin"
+    bin_path.write_bytes(image)
+
+    xdf_path = bundled_xdf_path("MS43", detect_firmware_version("MS43", image))
+    assert xdf_path is not None
+    workspace = QuickModsWorkspace()
+    workspace.load_bin(bin_path)
+    definition = workspace.load_definition(xdf_path)
+
+    assert definition.expected_size == 0x80000
+    assert len(workspace.switches()) == 21
