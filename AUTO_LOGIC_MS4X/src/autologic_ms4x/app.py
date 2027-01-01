@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pyqtgraph as pg
-from PySide6.QtCore import QTimer, Qt, QUrl
+from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -56,6 +56,17 @@ MS4X_PAGES = {
 }
 
 
+class PortDiscoveryWorker(QThread):
+    ports_ready = Signal(object)
+
+    def run(self) -> None:
+        try:
+            ports = available_serial_ports()
+        except Exception:
+            ports = []
+        self.ports_ready.emit(ports)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -73,6 +84,7 @@ class MainWindow(QMainWindow):
         self.live_history: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=400))
         self.curves: dict[str, object] = {}
         self.quickmods = QuickModsWorkspace()
+        self.port_discovery_worker: PortDiscoveryWorker | None = None
         self.simulator = SimulatorAdapter(EcuType.MS43)
         self.simulation_tick = 0
         self.simulator_timer = QTimer(self)
@@ -634,9 +646,16 @@ class MainWindow(QMainWindow):
     def _refresh_ports(self) -> None:
         if not hasattr(self, "port_selector"):
             return
+        if self.port_discovery_worker and self.port_discovery_worker.isRunning():
+            return
+        self.logger_status.setText("Wyszukuję dostępne porty COM…")
+        self.port_discovery_worker = PortDiscoveryWorker(self)
+        self.port_discovery_worker.ports_ready.connect(self._apply_ports)
+        self.port_discovery_worker.start()
+
+    def _apply_ports(self, ports: list[tuple[str, str]]) -> None:
         selected = self.port_selector.currentData()
         self.port_selector.clear()
-        ports = available_serial_ports()
         for name, description in ports:
             self.port_selector.addItem(f"{name} — {description}", name)
         if selected:
@@ -657,6 +676,11 @@ class MainWindow(QMainWindow):
             self.port_selector.addItem("Nie wykryto portu COM", None)
         if hasattr(self, "direct_port_label"):
             self.direct_port_label.setText(self.port_selector.currentData() or "Nie wykryto portu COM")
+        self.logger_status.setText(
+            "Wczytaj definicję ADX i wybierz port K-line."
+            if ports
+            else "Nie znaleziono portu COM. Podłącz interfejs i odśwież porty."
+        )
 
     def _start_direct_read(self) -> None:
         if self.read_worker and self.read_worker.isRunning():
@@ -1259,6 +1283,8 @@ class MainWindow(QMainWindow):
         if self.live_worker and self.live_worker.isRunning():
             self.live_worker.request_stop()
             self.live_worker.wait(1200)
+        if self.port_discovery_worker and self.port_discovery_worker.isRunning():
+            self.port_discovery_worker.wait(2000)
         if self.simulator_timer.isActive():
             self.simulator_timer.stop()
         super().closeEvent(event)

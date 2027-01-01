@@ -21,7 +21,7 @@ PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Files]
-Source: "..\..\AUTO_LOGIC_MS4X\dist\AUTO_LOGIC_MS4X.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\AUTO_LOGIC_MS4X\dist\AUTO_LOGIC_MS4X\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Tasks]
 Name: "desktopicon"; Description: "Utwórz skrót na pulpicie"; GroupDescription: "Dodatkowe skróty:"

@@ -5,5 +5,6 @@ __pycache__/
 AUTO_LOGIC_MS4X/dist/
 AUTO_LOGIC_MS4X/build/
 AUTO_LOGIC_MS4X/*.egg-info/
+*.egg-info/
 AUTO_LOGIC_MS4X/*.spec
 AUTO_LOGIC_MS4X_WINDOWS_PACKAGE/installer-output/

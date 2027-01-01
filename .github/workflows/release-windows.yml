@@ -44,7 +44,7 @@ jobs:
         working-directory: AUTO_LOGIC_MS4X
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+          python -m PyInstaller --noconfirm --clean --onedir --windowed `
             --name AUTO_LOGIC_MS4X `
             --paths src `
             --add-data "src\autologic_ms4x\assets\definitions;autologic_ms4x\assets\definitions" `
@@ -66,9 +66,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
           $releaseDir = 'AUTO_LOGIC_MS4X_WINDOWS_PACKAGE\installer-output'
           $setup = Join-Path $releaseDir 'AUTO_LOGIC_MS4X_Setup.exe'
-          $app = 'AUTO_LOGIC_MS4X\dist\AUTO_LOGIC_MS4X.exe'
+          $portableZip = Join-Path $releaseDir "AUTO_LOGIC_MS4X_Portable_$version.zip"
+          Compress-Archive -Path 'AUTO_LOGIC_MS4X\dist\AUTO_LOGIC_MS4X\*' -DestinationPath $portableZip -Force
           if (-not (Test-Path $setup)) { throw "Installer was not created: $setup" }
-          $checksums = @($app, $setup) | ForEach-Object {
+          $checksums = @($setup, $portableZip) | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 $_).Hash.ToLowerInvariant()
             "$hash *$(Split-Path $_ -Leaf)"
           }
@@ -82,7 +83,7 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $files = @(
             'AUTO_LOGIC_MS4X_WINDOWS_PACKAGE\installer-output\AUTO_LOGIC_MS4X_Setup.exe',
-            'AUTO_LOGIC_MS4X\dist\AUTO_LOGIC_MS4X.exe',
+            "AUTO_LOGIC_MS4X_WINDOWS_PACKAGE\installer-output\AUTO_LOGIC_MS4X_Portable_$($tag.Substring(1)).zip",
             'AUTO_LOGIC_MS4X_WINDOWS_PACKAGE\installer-output\SHA256SUMS.txt'
           )
           gh release view $tag *> $null
