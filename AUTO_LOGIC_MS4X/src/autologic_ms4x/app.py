@@ -37,6 +37,15 @@ from PySide6.QtWidgets import (
 from autologic_ms4x.domain.models import EcuType, Parameter
 from autologic_ms4x.ecu.simulator import SIMULATED_CHANNELS, SimulatorAdapter
 from autologic_ms4x.services.adx import AdxDefinition
+from autologic_ms4x.services.adx_catalog import (
+    MS4X_LOGGER_PAGE,
+    DownloadedAdx,
+    catalog_entries,
+    default_adx_cache_directory,
+    download_adx,
+    get_catalog_entry,
+    load_cached_adx,
+)
 from autologic_ms4x.services.live_logger import LiveLoggerWorker
 from autologic_ms4x.services.direct_read_worker import DirectReadWorker
 from autologic_ms4x.services.ms4x_direct import ReadProgress
@@ -89,6 +98,23 @@ class PortDiscoveryWorker(QThread):
         self.ports_ready.emit(ports)
 
 
+class AdxDownloadWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, key: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.key = key
+
+    def run(self) -> None:
+        try:
+            result = download_adx(self.key)
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.completed.emit(result)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -99,6 +125,7 @@ class MainWindow(QMainWindow):
         self.ecu_type = EcuType.UNKNOWN
         self.adx_definition: AdxDefinition | None = None
         self.live_worker: LiveLoggerWorker | None = None
+        self.adx_download_worker: AdxDownloadWorker | None = None
         self.read_worker: DirectReadWorker | None = None
         self.logger = ParameterLogger()
         self.recording = False
@@ -263,31 +290,53 @@ class MainWindow(QMainWindow):
         self.load_adx_button = QPushButton("Wczytaj ADX…")
         self.load_adx_button.clicked.connect(self._load_adx)
         connect_layout.addWidget(self.load_adx_button, 0, 2)
-        docs_button = QPushButton("Pobierz z MS4X ↗")
+        docs_button = QPushButton("Źródło MS4X ↗")
         docs_button.setObjectName("secondaryButton")
-        docs_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(MS4X_PAGES["logger"])))
+        docs_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(MS4X_LOGGER_PAGE)))
         connect_layout.addWidget(docs_button, 0, 3)
 
-        connect_layout.addWidget(QLabel("Port K-line"), 1, 0)
+        connect_layout.addWidget(QLabel("Profil silnika"), 1, 0)
+        self.adx_catalog_selector = QComboBox()
+        self.adx_catalog_selector.setMinimumWidth(390)
+        self.adx_catalog_selector.currentIndexChanged.connect(self._update_adx_cache_button)
+        connect_layout.addWidget(self.adx_catalog_selector, 1, 1)
+        self.download_adx_button = QPushButton("Pobierz i wczytaj")
+        self.download_adx_button.setObjectName("primaryButton")
+        self.download_adx_button.clicked.connect(self._download_selected_adx)
+        connect_layout.addWidget(self.download_adx_button, 1, 2)
+        self.cached_adx_button = QPushButton("Użyj pamięci offline")
+        self.cached_adx_button.setObjectName("secondaryButton")
+        self.cached_adx_button.clicked.connect(self._load_cached_selected_adx)
+        connect_layout.addWidget(self.cached_adx_button, 1, 3)
+
+        self.adx_catalog_note = QLabel(
+            "Wybierz rodzinę silnika. MS4X nie potwierdza jej przez sam OSID; rozszerzone ADX wymagają zgodnego patcha w ECU."
+        )
+        self.adx_catalog_note.setWordWrap(True)
+        self.adx_catalog_note.setObjectName("mutedLabel")
+        connect_layout.addWidget(self.adx_catalog_note, 2, 0, 1, 4)
+
+        connect_layout.addWidget(QLabel("Port K-line"), 3, 0)
         self.port_selector = QComboBox()
         self.port_selector.setMinimumWidth(220)
-        connect_layout.addWidget(self.port_selector, 1, 1)
+        connect_layout.addWidget(self.port_selector, 3, 1)
         refresh_ports = QPushButton("Odśwież porty")
         refresh_ports.setObjectName("secondaryButton")
         refresh_ports.clicked.connect(self._refresh_ports)
-        connect_layout.addWidget(refresh_ports, 1, 2)
+        connect_layout.addWidget(refresh_ports, 3, 2)
         self.connect_button = QPushButton("Połącz i loguj")
         self.connect_button.setObjectName("primaryButton")
         self.connect_button.clicked.connect(self._toggle_connection)
-        connect_layout.addWidget(self.connect_button, 1, 3)
+        connect_layout.addWidget(self.connect_button, 3, 3)
 
         self.logger_status = QLabel("Wczytaj definicję ADX i wybierz port K-line.")
         self.logger_status.setObjectName("mutedLabel")
-        connect_layout.addWidget(self.logger_status, 2, 0, 1, 4)
+        connect_layout.addWidget(self.logger_status, 4, 0, 1, 4)
         self.adx_command_summary = QLabel("Komendy loggera zostaną pokazane po wczytaniu ADX.")
         self.adx_command_summary.setWordWrap(True)
         self.adx_command_summary.setObjectName("codeNote")
-        connect_layout.addWidget(self.adx_command_summary, 3, 0, 1, 4)
+        connect_layout.addWidget(self.adx_command_summary, 5, 0, 1, 4)
+        self._refresh_adx_catalog()
         layout.addWidget(connect_group)
 
         controls = QHBoxLayout()
@@ -834,24 +883,123 @@ class MainWindow(QMainWindow):
         self.direct_read_button.setText("Identyfikuj i odczytaj ECU")
 
     def _change_ecu(self, index: int) -> None:
-        self.ecu_type = self.ecu_selector.itemData(index)
+        selected = self.ecu_selector.itemData(index)
+        try:
+            self.ecu_type = EcuType(selected)
+        except (TypeError, ValueError):
+            self.ecu_type = EcuType.UNKNOWN
+        self._refresh_adx_catalog()
         if self.ecu_type == EcuType.UNKNOWN:
             self.statusBar().showMessage("Wybierz MS42 albo MS43 przed połączeniem.")
         else:
             self.statusBar().showMessage(f"Wybrany profil: {self.ecu_type.value}. Zweryfikuj zgodność ADX/XDF.")
 
+    def _refresh_adx_catalog(self) -> None:
+        if not hasattr(self, "adx_catalog_selector"):
+            return
+        selected_key = self.adx_catalog_selector.currentData()
+        family = None if self.ecu_type == EcuType.UNKNOWN else self.ecu_type.value
+        entries = catalog_entries(family)
+        self.adx_catalog_selector.blockSignals(True)
+        self.adx_catalog_selector.clear()
+        self.adx_catalog_selector.addItem("Wybierz silnik i definicję…", None)
+        for entry in entries:
+            self.adx_catalog_selector.addItem(entry.label, entry.key)
+        if selected_key:
+            index = self.adx_catalog_selector.findData(selected_key)
+            if index >= 0:
+                self.adx_catalog_selector.setCurrentIndex(index)
+        self.adx_catalog_selector.blockSignals(False)
+        self._update_adx_cache_button()
+
+    def _update_adx_cache_button(self) -> None:
+        if not hasattr(self, "cached_adx_button"):
+            return
+        key = self.adx_catalog_selector.currentData()
+        if not key:
+            self.cached_adx_button.setEnabled(False)
+            self.cached_adx_button.setToolTip("Najpierw wybierz profil silnika.")
+            return
+        entry = get_catalog_entry(key)
+        path = default_adx_cache_directory() / entry.file_name
+        self.cached_adx_button.setEnabled(path.is_file())
+        self.cached_adx_button.setToolTip(
+            f"{path}" if path.is_file() else "Ta definicja nie została jeszcze pobrana na tym komputerze."
+        )
+
+    def _download_selected_adx(self) -> None:
+        key = self.adx_catalog_selector.currentData()
+        if not key:
+            QMessageBox.information(self, "Wybierz profil", "Wybierz rodzinę silnika dla definicji ADX.")
+            return
+        if self.ecu_type == EcuType.UNKNOWN:
+            QMessageBox.information(self, "Wybierz sterownik", "Najpierw wybierz MS42 albo MS43 w pasku sterownika.")
+            return
+        entry = get_catalog_entry(key)
+        if entry.ecu_family != self.ecu_type.value:
+            QMessageBox.warning(self, "Niezgodna rodzina ECU", "Wybrana definicja ADX nie jest przeznaczona dla bieżącego profilu ECU.")
+            return
+        if self.adx_download_worker and self.adx_download_worker.isRunning():
+            return
+
+        self.download_adx_button.setEnabled(False)
+        self.cached_adx_button.setEnabled(False)
+        self.logger_status.setText(f"Pobieram {entry.file_name} z oficjalnej strony MS4X… {entry.patch_requirement}")
+        self.adx_download_worker = AdxDownloadWorker(key, self)
+        self.adx_download_worker.completed.connect(self._on_adx_downloaded)
+        self.adx_download_worker.failed.connect(self._on_adx_download_failed)
+        self.adx_download_worker.start()
+
+    def _load_cached_selected_adx(self) -> None:
+        key = self.adx_catalog_selector.currentData()
+        if not key:
+            return
+        try:
+            result = load_cached_adx(key)
+        except (OSError, ValueError) as error:
+            QMessageBox.information(self, "Brak definicji offline", str(error))
+            self._update_adx_cache_button()
+            return
+        self._activate_adx(result.path)
+        self.logger_status.setText(
+            f"ADX z pamięci offline · SHA-256 {result.sha256[:16]}… · {result.entry.patch_requirement}"
+        )
+
+    def _on_adx_downloaded(self, result: DownloadedAdx) -> None:
+        self.download_adx_button.setEnabled(True)
+        self._update_adx_cache_button()
+        if self.ecu_type == EcuType.UNKNOWN or result.entry.ecu_family != self.ecu_type.value:
+            self.logger_status.setText(
+                f"ADX zapisano w pamięci aplikacji, ale nie wczytano: zmienił się profil ECU. Plik: {result.path}"
+            )
+            return
+        if self._activate_adx(result.path):
+            self.logger_status.setText(
+                f"Pobrano z MS4X · {result.size_bytes:,} B · SHA-256 {result.sha256[:16]}… · "
+                f"{result.entry.patch_requirement}"
+            )
+
+    def _on_adx_download_failed(self, message: str) -> None:
+        self.download_adx_button.setEnabled(True)
+        self._update_adx_cache_button()
+        self.logger_status.setText("Pobieranie ADX nie powiodło się. Jeśli plik jest w pamięci, użyj trybu offline.")
+        QMessageBox.warning(self, "Nie udało się pobrać ADX z MS4X", message)
+
     def _load_adx(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Wybierz definicję loggera TunerPro", "", "Definicje ADX (*.adx);;Wszystkie pliki (*.*)")
         if not path:
             return
+        self._activate_adx(Path(path))
+
+    def _activate_adx(self, path: str | Path) -> bool:
         try:
             definition = AdxDefinition.load(path)
         except (ValueError, OSError) as error:
             QMessageBox.critical(self, "Nie można wczytać ADX", str(error))
-            return
+            return False
         if self.live_worker and self.live_worker.isRunning():
             QMessageBox.warning(self, "Logger połączony", "Najpierw rozłącz aktywną sesję DS2.")
-            return
+            return False
         self.adx_definition = definition
         self.logger.clear()
         self.live_parameters.clear()
@@ -885,6 +1033,7 @@ class MainWindow(QMainWindow):
             self._set_table_item(self.parameter_table, index, 3, "—")
             self._set_table_item(self.parameter_table, index, 4, "—")
         self.statusBar().showMessage(f"ADX gotowy: {len(definition.values)} kanałów; sprawdź wersję ECU i wymagany patch.")
+        return True
 
     def _toggle_connection(self) -> None:
         if self.live_worker and self.live_worker.isRunning():
@@ -1302,6 +1451,8 @@ class MainWindow(QMainWindow):
         if self.read_worker and self.read_worker.isRunning():
             self.read_worker.request_cancel()
             self.read_worker.wait(6000)
+        if self.adx_download_worker and self.adx_download_worker.isRunning():
+            self.adx_download_worker.wait(22000)
         if self.live_worker and self.live_worker.isRunning():
             self.live_worker.request_stop()
             self.live_worker.wait(1200)

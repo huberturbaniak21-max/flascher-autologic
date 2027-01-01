@@ -4,7 +4,8 @@ Samodzielna aplikacja Windows dla BMW MS42/MS43. Identyfikuje ECU i wykonuje pe�
 
 ## Funkcje
 
-- Logger DS2/K-line korzysta z komend, kanałów, jednostek i skalowań z wczytanego pliku ADX.
+- Logger DS2/K-line korzysta z komend, kanałów, jednostek i skalowań z dopasowanego pliku ADX.
+- Zakładka Logger pobiera wspierane ADX bezpośrednio z oficjalnej strony MS4X i zapisuje je w pamięci aplikacji; przy kolejnym uruchomieniu można użyć ich offline.
 - Przycisk „Identyfikuj i odczytaj ECU” sam wykrywa MS42/MS43, odczytuje HW/SW i zapisuje pełny obraz 512 KiB oraz raport JSON.
 - Odczyt weryfikuje echo kabla, długość i XOR ramek. Nie implementuje komend zapisu, kasowania pamięci ani programowania ECU.
 - Logger wyświetla bieżące wartości, min/max, wykres kanałów oraz zapisuje wybrane kanały do CSV.
@@ -21,10 +22,12 @@ Pliki pobieraj z oficjalnych stron i wybieraj wersję zgodną z ECU:
 
 - [MS42 XDF](https://github.com/ms4x-net/ms42/tree/main/definitions) — opublikowana definicja dotyczy software 0110C6; repo zawiera osobne XDF dla 512 KB i 32 KB.
 - [MS43 XDF](https://github.com/ms4x-net/ms43/tree/main/definitions) — dobierz wersję OSID oraz definicję 512 KB albo 64 KB.
-- [ADX loggerów MS4X](https://www.ms4x.net/wiki/Logger_Definition_Files) — część loggerów rozszerzonych wymaga odpowiadającego patcha w ECU.
+- [ADX loggerów MS4X](https://www.ms4x.net/index.php/Logger_Definition_Files) — aplikacja pobiera wybrane definicje MS42/MS43 bezpośrednio z wiki; część loggerów rozszerzonych wymaga odpowiadającego patcha w ECU.
 - [Dokumentacja MS4X Flasher](https://www.ms4x.net/wiki/MS4X_Dev_Group_Flasher).
 
-AUTO_LOGIC nie pakuje firmware BIN ani plików ADX. Oficjalne XDF-y wspieranych wersji MS42/MS43 są dołączone; pozostałe definicje wczytuj jako własne pliki i dopasuj do wersji oprogramowania.
+AUTO_LOGIC nie pakuje firmware BIN ani ADX. Wybrane definicje ADX pobiera z oficjalnego MS4X na żądanie i przechowuje lokalnie; źródło i hash pliku są widoczne w aplikacji. Oficjalne XDF-y wspieranych wersji MS42/MS43 są dołączone.
+
+Szczegóły katalogu i walidacji opisuje [dokumentacja automatycznego ADX](docs/ADX_AUTO_DOWNLOAD.md).
 
 ## Uruchomienie źródeł w Windows
 
@@ -40,7 +43,7 @@ pip install -e ".[dev]"
 auto-logic-ms4x
 ```
 
-Tryby połączenia wymagają kabla widocznego jako port COM. Do pełnego odczytu wybierz port FTDI/K+DCAN i kliknij „Identyfikuj i odczytaj ECU”. Logger ADX nadal wymaga własnego, zgodnego pliku i odpowiedniego patcha ECU.
+Tryby połączenia wymagają kabla widocznego jako port COM. Do pełnego odczytu wybierz port FTDI/K+DCAN i kliknij „Identyfikuj i odczytaj ECU”. W loggerze wybierz sterownik i rodzinę silnika, a następnie kliknij „Pobierz i wczytaj”; aplikacja pobierze ADX z MS4X. Rozszerzony logger nadal wymaga odpowiedniego patcha ECU.
 
 ## Ważne ograniczenia
 
@@ -48,7 +51,7 @@ Tryby połączenia wymagają kabla widocznego jako port COM. Do pełnego odczytu
 - Zakładka Quick Mods używa wyłącznie opisów i wartości z załadowanego XDF. Wymaga ręcznej kontroli konfiguracji samochodu.
 - Po modyfikacji pliku użyj MS4X Flasher do weryfikacji checksum. AUTO_LOGIC nie programuje ECU.
 - AUTO_LOGIC nie zapisuje danych do ECU. Kasowanie DTC i reset adaptacji nie są częścią wbudowanego trybu odczytu.
-- Kanały rozszerzonego loggera działają tylko wtedy, gdy dany ADX i wymagany patch pasują do ECU.
+- OSID nie identyfikuje dokładnej rodziny silnika ani obecności patcha loggera. Wybierz właściwy profil silnika; kanały rozszerzone działają tylko wtedy, gdy dany ADX i patch pasują do ECU.
 
 ## Dane binarne XDF
 
