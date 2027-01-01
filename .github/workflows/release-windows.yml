@@ -44,7 +44,7 @@ jobs:
         working-directory: AUTO_LOGIC_MS4X
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onedir --windowed `
+          python -m PyInstaller --noconfirm --clean --onedir --console `
             --name AUTO_LOGIC_MS4X `
             --paths src `
             --add-data "src\autologic_ms4x\assets\definitions;autologic_ms4x\assets\definitions" `

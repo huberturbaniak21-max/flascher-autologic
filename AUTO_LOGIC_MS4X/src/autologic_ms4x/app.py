@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import subprocess
 import sys
 from collections import defaultdict, deque
@@ -44,6 +45,27 @@ from autologic_ms4x.services.logger import ParameterLogger
 from autologic_ms4x.services.quickmods import QuickModsWorkspace
 from autologic_ms4x.services.ds2 import available_serial_ports
 from autologic_ms4x.services.xdf import sha256_file
+
+
+def _hide_private_console() -> None:
+    """Hide a console created for a Windows GUI launch, but keep shared terminals visible."""
+    if sys.platform != "win32":
+        return
+    try:
+        from ctypes import wintypes
+
+        console = ctypes.windll.kernel32.GetConsoleWindow()
+        if not console:
+            return
+        process_ids = (wintypes.DWORD * 16)()
+        process_count = ctypes.windll.kernel32.GetConsoleProcessList(process_ids, len(process_ids))
+        if process_count == 1:
+            ctypes.windll.user32.ShowWindow(console, 0)
+    except Exception:
+        return
+
+
+_hide_private_console()
 
 
 MS4X_PAGES = {
