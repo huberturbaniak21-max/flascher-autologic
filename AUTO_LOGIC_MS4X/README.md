@@ -6,7 +6,9 @@ Samodzielna aplikacja Windows dla BMW MS42/MS43. Identyfikuje ECU i wykonuje pe�
 
 - Logger DS2/K-line korzysta z komend, kanałów, jednostek i skalowań z dopasowanego pliku ADX.
 - Zakładka Logger pobiera wspierane ADX bezpośrednio z oficjalnej strony MS4X i zapisuje je w pamięci aplikacji; przy kolejnym uruchomieniu można użyć ich offline.
-- Przycisk „Identyfikuj i odczytaj ECU” sam wykrywa MS42/MS43, odczytuje HW/SW i zapisuje pełny obraz 512 KiB oraz raport JSON.
+- Panel główny wykrywa port USB-Serial/FTDI. Osobny przycisk wysyła identyfikacyjne zapytanie DS2 (9600 8E1) i pokazuje oddzielnie stan kabla oraz odpowiedź ECU.
+- Po rozpoznaniu rodziny ECU aplikacja automatycznie pobiera lub sprawdza w pamięci wszystkie oficjalne ADX tej rodziny; użytkownik potwierdza wariant silnika, którego OSID sam nie rozstrzyga.
+- Pełny odczyt 512 KiB pozostaje osobną operacją. Po potwierdzonej odpowiedzi odczytuje HW/SW i zapisuje BIN oraz raport JSON.
 - Odczyt weryfikuje echo kabla, długość i XOR ramek. Nie implementuje komend zapisu, kasowania pamięci ani programowania ECU.
 - Logger wyświetla bieżące wartości, min/max, wykres kanałów oraz zapisuje wybrane kanały do CSV.
 - Po pełnym odczycie MS43 aplikacja rozpoznaje OSID z pola Softwareversion i sama ładuje zgodny XDF do Quick Mods.
@@ -43,7 +45,7 @@ pip install -e ".[dev]"
 auto-logic-ms4x
 ```
 
-Tryby połączenia wymagają kabla widocznego jako port COM. Do pełnego odczytu wybierz port FTDI/K+DCAN i kliknij „Identyfikuj i odczytaj ECU”. W loggerze wybierz sterownik i rodzinę silnika, a następnie kliknij „Pobierz i wczytaj”; aplikacja pobierze ADX z MS4X. Rozszerzony logger nadal wymaga odpowiedniego patcha ECU.
+Tryby połączenia wymagają kabla widocznego jako port COM. Panel główny sam wybiera wykryty interfejs FTDI/K+DCAN. Najpierw kliknij „Identyfikuj ECU po kablu”; po potwierdzeniu odpowiedzi możesz uruchomić pełny odczyt w zakładce „Odczyt ECU”. W loggerze wybierz rodzinę silnika, a następnie kliknij „Pobierz i wczytaj”; aplikacja pobierze ADX z MS4X. Rozszerzony logger nadal wymaga odpowiedniego patcha ECU.
 
 ## Ważne ograniczenia
 

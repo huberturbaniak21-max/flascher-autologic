@@ -11,7 +11,17 @@ from autologic_ms4x.services.adx import AdxDefinition, AdxExchange, AdxListen
 
 
 def available_serial_ports() -> list[tuple[str, str]]:
-    return [(port.device, port.description or port.device) for port in list_ports.comports()]
+    result: list[tuple[str, str]] = []
+    for port in list_ports.comports():
+        parts = [port.description or port.device]
+        if port.vid is not None and port.pid is not None:
+            parts.append(f"VID {port.vid:04X}:PID {port.pid:04X}")
+            if port.vid == 0x0403:
+                parts.insert(0, "FTDI")
+        if port.serial_number:
+            parts.append(f"SN {port.serial_number}")
+        result.append((port.device, " · ".join(parts)))
+    return result
 
 
 class Ds2Session:

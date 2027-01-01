@@ -27,9 +27,9 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -39,15 +39,18 @@ from autologic_ms4x.ecu.simulator import SIMULATED_CHANNELS, SimulatorAdapter
 from autologic_ms4x.services.adx import AdxDefinition
 from autologic_ms4x.services.adx_catalog import (
     MS4X_LOGGER_PAGE,
+    AdxFamilyResult,
     DownloadedAdx,
     catalog_entries,
     default_adx_cache_directory,
     download_adx,
+    ensure_family_adx,
     get_catalog_entry,
     load_cached_adx,
 )
 from autologic_ms4x.services.live_logger import LiveLoggerWorker
 from autologic_ms4x.services.direct_read_worker import DirectReadWorker
+from autologic_ms4x.services.ds2_identity import Ds2Identity, identify_ecu
 from autologic_ms4x.services.ms4x_direct import ReadProgress
 from autologic_ms4x.services.official_definitions import bundled_xdf_path, detect_firmware_version
 from autologic_ms4x.services.logger import ParameterLogger
@@ -98,6 +101,23 @@ class PortDiscoveryWorker(QThread):
         self.ports_ready.emit(ports)
 
 
+class EcuIdentifyWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, port_name: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.port_name = port_name
+
+    def run(self) -> None:
+        try:
+            identity = identify_ecu(self.port_name)
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.completed.emit(identity)
+
+
 class AdxDownloadWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
@@ -115,18 +135,49 @@ class AdxDownloadWorker(QThread):
             self.completed.emit(result)
 
 
+class AdxFamilyDownloadWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, family: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.family = family
+
+    def run(self) -> None:
+        try:
+            result = ensure_family_adx(self.family)
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.completed.emit(result)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AUTO_LOGIC MS4X | Workbench")
-        self.resize(1440, 940)
-        self.setMinimumSize(1080, 720)
+        self.setMinimumSize(1024, 650)
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1360, 860)
+        else:
+            available = screen.availableGeometry()
+            width = min(1700, max(1024, available.width() - 34))
+            height = min(940, max(650, available.height() - 34))
+            self.resize(width, height)
+            self.move(
+                available.x() + max(0, (available.width() - width) // 2),
+                available.y() + max(0, (available.height() - height) // 2),
+            )
 
         self.ecu_type = EcuType.UNKNOWN
         self.adx_definition: AdxDefinition | None = None
         self.live_worker: LiveLoggerWorker | None = None
         self.adx_download_worker: AdxDownloadWorker | None = None
+        self.adx_family_worker: AdxFamilyDownloadWorker | None = None
+        self.adx_families_ready: set[str] = set()
         self.read_worker: DirectReadWorker | None = None
+        self.identity_worker: EcuIdentifyWorker | None = None
         self.logger = ParameterLogger()
         self.recording = False
         self.live_parameters: dict[str, Parameter] = {}
@@ -140,45 +191,122 @@ class MainWindow(QMainWindow):
         self.simulator_timer.timeout.connect(self._refresh_simulator)
 
         root = QWidget()
-        root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(22, 18, 22, 12)
-        root_layout.setSpacing(14)
+        root.setObjectName("appRoot")
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        shell.addWidget(self._build_sidebar())
+
+        workspace = QWidget()
+        root_layout = QVBoxLayout(workspace)
+        root_layout.setContentsMargins(26, 20, 26, 10)
+        root_layout.setSpacing(13)
         root_layout.addWidget(self._build_header())
         root_layout.addWidget(self._build_top_controls())
 
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.addTab(self._build_dashboard(), "Przegląd")
-        self.tabs.addTab(self._build_logger(), "Logger")
-        self.tabs.addTab(self._build_diagnostics(), "Diagnostyka")
-        self.tabs.addTab(self._build_quickmods(), "Quick Mods")
-        self.tabs.addTab(self._build_adaptations(), "Adaptacje")
-        self.tabs.addTab(self._build_flasher(), "Flasher")
-        self.tabs.addTab(self._build_simulator(), "Testy offline")
+        self.tabs = QStackedWidget()
+        for builder in (
+            self._build_dashboard,
+            self._build_logger,
+            self._build_diagnostics,
+            self._build_quickmods,
+            self._build_adaptations,
+            self._build_flasher,
+            self._build_simulator,
+        ):
+            self.tabs.addWidget(self._scroll_page(builder()))
+        self.port_selector.currentIndexChanged.connect(self._sync_dashboard_port)
         root_layout.addWidget(self.tabs, 1)
+        self.tabs.currentChanged.connect(self._on_page_changed)
+        shell.addWidget(workspace, 1)
         self.setCentralWidget(root)
 
-        self.statusBar().showMessage("Gotowy. Podłącz K+DCAN, a AUTO_LOGIC zidentyfikuje i odczyta ECU.")
+        self.statusBar().showMessage("Gotowy. Kabel COM jest skanowany; kliknij „Identyfikuj ECU po kablu”.")
         self._refresh_flasher_summary()
         self._refresh_simulator()
+
+    @staticmethod
+    def _scroll_page(page: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setObjectName("pageScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(page)
+        return scroll
+
+    def _build_sidebar(self) -> QWidget:
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(226)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(17, 22, 15, 17)
+        layout.setSpacing(7)
+
+        brand = QLabel("AUTO<span style='color:#f28b25'>_</span>LOGIC")
+        brand.setObjectName("sideBrand")
+        brand.setTextFormat(Qt.TextFormat.RichText)
+        subtitle = QLabel("ENGINE CONTROL SOLUTIONS")
+        subtitle.setObjectName("sideSubtitle")
+        layout.addWidget(brand)
+        layout.addWidget(subtitle)
+        layout.addSpacing(23)
+
+        self.navigation_buttons: list[QPushButton] = []
+        navigation = (
+            ("01", "Panel główny"),
+            ("02", "Datalogger"),
+            ("03", "Diagnostyka"),
+            ("04", "Quick Mods"),
+            ("05", "Adaptacje"),
+            ("06", "Odczyt ECU"),
+            ("07", "Testy offline"),
+        )
+        for index, (number, title) in enumerate(navigation):
+            button = QPushButton(f"{number}   {title}")
+            button.setObjectName("navButton")
+            button.setCheckable(True)
+            button.setChecked(index == 0)
+            button.clicked.connect(lambda _checked=False, page=index: self._select_page(page))
+            self.navigation_buttons.append(button)
+            layout.addWidget(button)
+
+        layout.addStretch(1)
+        footer = QLabel("AUTO_LOGIC MS4X\nMS42 / MS43 · DS2 / K-Line")
+        footer.setObjectName("sideFooter")
+        footer.setWordWrap(True)
+        layout.addWidget(footer)
+        return sidebar
+
+    def _select_page(self, index: int) -> None:
+        self.tabs.setCurrentIndex(index)
+
+    def _on_page_changed(self, index: int) -> None:
+        titles = ("Panel główny", "Datalogger", "Diagnostyka", "Quick Mods", "Adaptacje", "Odczyt ECU", "Testy offline")
+        if hasattr(self, "page_heading") and 0 <= index < len(titles):
+            self.page_heading.setText(titles[index])
+        for button_index, button in enumerate(getattr(self, "navigation_buttons", [])):
+            button.setChecked(button_index == index)
 
     def _build_header(self) -> QWidget:
         frame = QFrame()
         frame.setObjectName("hero")
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(20, 17, 20, 17)
+        layout.setContentsMargins(5, 6, 5, 6)
         left = QVBoxLayout()
-        title = QLabel("AUTO_LOGIC  MS4X")
-        title.setObjectName("heroTitle")
-        subtitle = QLabel("Logger, definicje ECU i narzędzia serwisowe BMW MS42 / MS43")
+        self.page_heading = QLabel("Panel główny")
+        self.page_heading.setObjectName("heroTitle")
+        subtitle = QLabel("AUTO LOGIC SOFTWARE  ·  Programator sterowników Siemens DME")
         subtitle.setObjectName("heroSubtitle")
-        left.addWidget(title)
+        left.addWidget(self.page_heading)
         left.addWidget(subtitle)
         layout.addLayout(left)
         layout.addStretch(1)
-        self.connection_badge = QLabel("●  ROZŁĄCZONO")
+        self.connection_badge = QLabel("●  ECU ROZŁĄCZONE")
         self.connection_badge.setObjectName("statusBadge")
         layout.addWidget(self.connection_badge)
+        local_badge = QLabel("APLIKACJA WINDOWS")
+        local_badge.setObjectName("localBadge")
+        layout.addWidget(local_badge)
         return frame
 
     def _build_top_controls(self) -> QWidget:
@@ -215,64 +343,219 @@ class MainWindow(QMainWindow):
     def _build_dashboard(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(8, 15, 8, 8)
-        layout.setSpacing(15)
+        layout.setContentsMargins(0, 7, 0, 0)
+        layout.setSpacing(13)
 
-        intro = QFrame()
-        intro.setObjectName("surface")
-        intro_layout = QVBoxLayout(intro)
-        intro_layout.setContentsMargins(20, 18, 20, 18)
-        heading = QLabel("Stanowisko pracy")
-        heading.setObjectName("sectionTitle")
-        text = QLabel(
-            "Podłącz K+DCAN, wybierz wykryty port i uruchom identyfikację. AUTO_LOGIC odczyta "
-            "HW/SW ECU oraz zapisze pełną kopię BIN bezpośrednio przez DS2. Quick Mods zmieniają "
-            "wyłącznie lokalną kopię odczytu."
+        banner = QFrame()
+        banner.setObjectName("localBanner")
+        banner_layout = QHBoxLayout(banner)
+        banner_layout.setContentsMargins(16, 11, 16, 11)
+        banner_text = QLabel(
+            "AUTO_LOGIC LOCAL MODE  ·  Odczyt ECU i identyfikacja DS2 są dostępne. "
+            "Quick Mods zapisują wyłącznie nową kopię lokalnego pliku BIN."
         )
-        text.setWordWrap(True)
-        text.setObjectName("mutedLabel")
-        intro_layout.addWidget(heading)
-        intro_layout.addWidget(text)
-        layout.addWidget(intro)
+        banner_text.setWordWrap(True)
+        banner_text.setObjectName("bannerText")
+        banner_layout.addWidget(banner_text, 1)
+        banner_tag = QLabel("MS42 / MS43")
+        banner_tag.setObjectName("bannerTag")
+        banner_layout.addWidget(banner_tag)
+        layout.addWidget(banner)
 
-        cards = QGridLayout()
-        cards.setSpacing(12)
-        cards.addWidget(self._metric_card("Logger", "ADX → DS2", "Parametry, wykres i CSV"), 0, 0)
-        cards.addWidget(self._metric_card("Quick Mods", "XDF + BIN", "Edytuj opisane przełączniki"), 0, 1)
-        cards.addWidget(self._metric_card("Diagnostyka", "DS2", "Odczyt ECU i status połączenia"), 0, 2)
-        cards.addWidget(self._metric_card("Flasher", "Walidacja plików", "Hash, rozmiar i kopia robocza"), 0, 3)
-        layout.addLayout(cards)
+        columns = QGridLayout()
+        columns.setSpacing(13)
+        left = QVBoxLayout()
+        left.setSpacing(13)
+        right = QVBoxLayout()
+        right.setSpacing(13)
 
-        note = QFrame()
-        note.setObjectName("infoBanner")
-        note_layout = QVBoxLayout(note)
-        note_layout.setContentsMargins(17, 13, 17, 13)
-        note_title = QLabel("Ważne dla poprawnego dopasowania")
-        note_title.setObjectName("infoTitle")
-        note_text = QLabel(
-            "MS42 i MS43 nie używają zamiennych firmware ani definicji. Rozszerzony logger "
-            "wymaga właściwego ADX i patcha ECU. Nieznane komendy oraz procedury adaptacji "
-            "pozostają poza aplikacją."
-        )
-        note_text.setWordWrap(True)
-        note_layout.addWidget(note_title)
-        note_layout.addWidget(note_text)
-        layout.addWidget(note)
-
-        links = QHBoxLayout()
-        for label, url in (
-            ("MS42: XDF i wersje", MS4X_PAGES["ms42"]),
-            ("MS43: XDF i wersje", MS4X_PAGES["ms43"]),
-            ("ADX loggerów", MS4X_PAGES["logger"]),
+        ecu_card = QFrame()
+        ecu_card.setObjectName("surface")
+        ecu_layout = QVBoxLayout(ecu_card)
+        ecu_layout.setContentsMargins(17, 15, 17, 16)
+        ecu_head = QHBoxLayout()
+        ecu_title = QLabel("Wybór sterownika")
+        ecu_title.setObjectName("sectionTitle")
+        ecu_head.addWidget(ecu_title)
+        ecu_head.addStretch(1)
+        ecu_mode = QLabel("MS42 / MS43")
+        ecu_mode.setObjectName("greenTag")
+        ecu_head.addWidget(ecu_mode)
+        ecu_layout.addLayout(ecu_head)
+        ecu_choices = QHBoxLayout()
+        ecu_choices.setSpacing(9)
+        for label, family, detail in (
+            ("MS42", EcuType.MS42, "M52TU"),
+            ("MS43", EcuType.MS43, "M54"),
         ):
-            button = QPushButton(label + " ↗")
-            button.setObjectName("linkButton")
-            button.clicked.connect(lambda _checked=False, target=url: QDesktopServices.openUrl(QUrl(target)))
-            links.addWidget(button)
-        links.addStretch(1)
-        layout.addLayout(links)
-        layout.addStretch(1)
+            choice = QPushButton(f"{label}\n{detail} · wybierz profil")
+            choice.setObjectName("ecuChoice")
+            choice.setCheckable(True)
+            choice.setChecked(self.ecu_type == family)
+            choice.clicked.connect(lambda _checked=False, selected=family: self._select_ecu_profile(selected))
+            ecu_choices.addWidget(choice)
+            if family == EcuType.MS42:
+                self.ms42_choice = choice
+            else:
+                self.ms43_choice = choice
+        ecu_layout.addLayout(ecu_choices)
+        left.addWidget(ecu_card)
+
+        cable_card = QFrame()
+        cable_card.setObjectName("surface")
+        cable_layout = QVBoxLayout(cable_card)
+        cable_layout.setContentsMargins(17, 15, 17, 16)
+        cable_head = QHBoxLayout()
+        cable_title = QLabel("Wykrywanie interfejsu K+DCAN")
+        cable_title.setObjectName("sectionTitle")
+        cable_head.addWidget(cable_title)
+        cable_head.addStretch(1)
+        self.dashboard_cable_tag = QLabel("SZUKAM PORTU")
+        self.dashboard_cable_tag.setObjectName("amberTag")
+        cable_head.addWidget(self.dashboard_cable_tag)
+        cable_layout.addLayout(cable_head)
+        self.dashboard_cable_status = QLabel("Skanuję porty COM…")
+        self.dashboard_cable_status.setObjectName("cardValueSmall")
+        cable_layout.addWidget(self.dashboard_cable_status)
+        self.dashboard_cable_detail = QLabel("Wykrycie kabla nie oznacza jeszcze odpowiedzi ECU.")
+        self.dashboard_cable_detail.setObjectName("mutedLabel")
+        self.dashboard_cable_detail.setWordWrap(True)
+        cable_layout.addWidget(self.dashboard_cable_detail)
+        cable_buttons = QHBoxLayout()
+        self.dashboard_scan_button = QPushButton("Skanuj ponownie")
+        self.dashboard_scan_button.setObjectName("secondaryButton")
+        self.dashboard_scan_button.clicked.connect(self._refresh_ports)
+        cable_buttons.addWidget(self.dashboard_scan_button)
+        self.dashboard_identify_button = QPushButton("Identyfikuj ECU po kablu")
+        self.dashboard_identify_button.setObjectName("primaryButton")
+        self.dashboard_identify_button.clicked.connect(self._identify_ecu)
+        cable_buttons.addWidget(self.dashboard_identify_button)
+        cable_layout.addLayout(cable_buttons)
+        left.addWidget(cable_card)
+
+        ops_card = QFrame()
+        ops_card.setObjectName("surface")
+        ops_layout = QVBoxLayout(ops_card)
+        ops_layout.setContentsMargins(17, 15, 17, 16)
+        ops_title = QLabel("Operacje stanowiska")
+        ops_title.setObjectName("sectionTitle")
+        ops_layout.addWidget(ops_title)
+        ops_grid = QGridLayout()
+        ops_grid.setSpacing(9)
+        for index, (title, detail, page_index) in enumerate((
+            ("Odczyt ECU", "Identyfikacja i kopia flash", 5),
+            ("Datalogger", "ADX, próbki i CSV", 1),
+            ("Quick Mods", "XDF i lokalny BIN", 3),
+            ("Diagnostyka", "Status ECU i narzędzia", 2),
+        )):
+            action = QPushButton(f"{title}\n{detail}")
+            action.setObjectName("actionCard")
+            action.clicked.connect(lambda _checked=False, target=page_index: self._select_page(target))
+            ops_grid.addWidget(action, index // 2, index % 2)
+        ops_layout.addLayout(ops_grid)
+        left.addWidget(ops_card)
+
+        status_card = QFrame()
+        status_card.setObjectName("surface")
+        status_layout = QVBoxLayout(status_card)
+        status_layout.setContentsMargins(17, 15, 17, 16)
+        status_heading = QHBoxLayout()
+        status_title = QLabel("Stan połączenia")
+        status_title.setObjectName("sectionTitle")
+        status_heading.addWidget(status_title)
+        status_heading.addStretch(1)
+        self.dashboard_ecu_tag = QLabel("ECU OFFLINE")
+        self.dashboard_ecu_tag.setObjectName("amberTag")
+        status_heading.addWidget(self.dashboard_ecu_tag)
+        status_layout.addLayout(status_heading)
+        status_layout.addWidget(QLabel("Interfejs USB / port COM"))
+        self.dashboard_port_value = QLabel("Nie znaleziono portu")
+        self.dashboard_port_value.setObjectName("codeNote")
+        status_layout.addWidget(self.dashboard_port_value)
+        status_layout.addWidget(QLabel("Identyfikacja sterownika"))
+        self.dashboard_ecu_value = QLabel("Oczekiwanie na identyfikację")
+        self.dashboard_ecu_value.setObjectName("codeNote")
+        status_layout.addWidget(self.dashboard_ecu_value)
+        self.dashboard_id_detail = QLabel("Kliknij „Identyfikuj ECU po kablu”, aby wysłać bezpieczne zapytanie DS2.")
+        self.dashboard_id_detail.setObjectName("mutedLabel")
+        self.dashboard_id_detail.setWordWrap(True)
+        status_layout.addWidget(self.dashboard_id_detail)
+        right.addWidget(status_card)
+
+        info_card = QFrame()
+        info_card.setObjectName("infoBanner")
+        info_layout = QVBoxLayout(info_card)
+        info_layout.setContentsMargins(16, 13, 16, 14)
+        safety_title = QLabel("Bezpieczeństwo")
+        safety_title.setObjectName("infoTitle")
+        safety_text = QLabel(
+            "Identyfikacja i odczyt nie zmieniają ECU. Zapis, kasowanie błędów i reset adaptacji "
+            "nie są uruchamiane przez tę aplikację."
+        )
+        safety_text.setWordWrap(True)
+        info_layout.addWidget(safety_title)
+        info_layout.addWidget(safety_text)
+        right.addWidget(info_card)
+
+        definitions = QFrame()
+        definitions.setObjectName("surface")
+        definitions_layout = QVBoxLayout(definitions)
+        definitions_layout.setContentsMargins(16, 13, 16, 14)
+        definitions_title = QLabel("Automatyczne dopasowanie definicji")
+        definitions_title.setObjectName("sectionTitle")
+        definitions_layout.addWidget(definitions_title)
+        definitions_text = QLabel(
+            "Po odczycie pełnego BIN program dopasowuje XDF do rozpoznanej wersji. "
+            "ADX pobiera z MS4X; wersja silnika musi być potwierdzona, bo sam OSID nie zawsze ją określa."
+        )
+        definitions_text.setWordWrap(True)
+        definitions_text.setObjectName("mutedLabel")
+        definitions_layout.addWidget(definitions_text)
+        right.addWidget(definitions)
+        right.addStretch(1)
+
+        columns.addLayout(left, 0, 0)
+        columns.addLayout(right, 0, 1)
+        columns.setColumnStretch(0, 3)
+        columns.setColumnStretch(1, 2)
+        self.dashboard_columns = columns
+        self.dashboard_left = left
+        self.dashboard_right = right
+        self.dashboard_compact = None
+        self._layout_dashboard_columns()
+        layout.addLayout(columns, 1)
         return page
+
+    def _layout_dashboard_columns(self) -> None:
+        if not hasattr(self, "dashboard_columns"):
+            return
+        compact = self.width() < 1600
+        if compact == self.dashboard_compact:
+            return
+        while self.dashboard_columns.count():
+            self.dashboard_columns.takeAt(0)
+        if compact:
+            self.dashboard_columns.addLayout(self.dashboard_left, 0, 0, 1, 2)
+            self.dashboard_columns.addLayout(self.dashboard_right, 1, 0, 1, 2)
+            self.dashboard_columns.setColumnStretch(0, 1)
+            self.dashboard_columns.setColumnStretch(1, 0)
+        else:
+            self.dashboard_columns.addLayout(self.dashboard_left, 0, 0)
+            self.dashboard_columns.addLayout(self.dashboard_right, 0, 1)
+            self.dashboard_columns.setColumnStretch(0, 3)
+            self.dashboard_columns.setColumnStretch(1, 2)
+        self.dashboard_compact = compact
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout_dashboard_columns()
+
+    def _select_ecu_profile(self, family: EcuType) -> None:
+        index = self.ecu_selector.findData(family)
+        if index >= 0:
+            self.ecu_selector.setCurrentIndex(index)
+        self.ms42_choice.setChecked(family == EcuType.MS42)
+        self.ms43_choice.setChecked(family == EcuType.MS43)
 
     def _build_logger(self) -> QWidget:
         page = QWidget()
@@ -747,11 +1030,183 @@ class MainWindow(QMainWindow):
             self.port_selector.addItem("Nie wykryto portu COM", None)
         if hasattr(self, "direct_port_label"):
             self.direct_port_label.setText(self.port_selector.currentData() or "Nie wykryto portu COM")
+        if hasattr(self, "dashboard_cable_status"):
+            if ports:
+                name = self.port_selector.currentData()
+                description = self.port_selector.currentText().partition(" — ")[2]
+                self.dashboard_cable_status.setText(f"Kabel wykryty · {name}")
+                self.dashboard_cable_detail.setText(
+                    f"{description or 'Port szeregowy dostępny'}. Sprawdź ECU osobnym zapytaniem DS2."
+                )
+                self.dashboard_cable_tag.setText("KABEL WYKRYTY")
+                self.dashboard_cable_tag.setObjectName("greenTag")
+            else:
+                self.dashboard_cable_status.setText("Nie wykryto portu COM")
+                self.dashboard_cable_detail.setText(
+                    "Podłącz interfejs USB i kliknij „Skanuj ponownie”."
+                )
+                self.dashboard_cable_tag.setText("BRAK KABLA")
+                self.dashboard_cable_tag.setObjectName("amberTag")
+            self.dashboard_cable_tag.style().unpolish(self.dashboard_cable_tag)
+            self.dashboard_cable_tag.style().polish(self.dashboard_cable_tag)
+            self.dashboard_port_value.setText(
+                self.port_selector.currentText() if self.port_selector.currentData() else "Nie znaleziono portu"
+            )
         self.logger_status.setText(
             "Wczytaj definicję ADX i wybierz port K-line."
             if ports
             else "Nie znaleziono portu COM. Podłącz interfejs i odśwież porty."
         )
+
+    def _sync_dashboard_port(self, _index: int = -1) -> None:
+        if not hasattr(self, "port_selector") or not hasattr(self, "dashboard_port_value"):
+            return
+        port_name = self.port_selector.currentData()
+        self.dashboard_port_value.setText(
+            self.port_selector.currentText() if port_name else "Nie znaleziono portu"
+        )
+        if hasattr(self, "direct_port_label"):
+            self.direct_port_label.setText(port_name or "Nie wykryto portu COM")
+        if port_name and not self.dashboard_cable_status.text().startswith("Kabel wykryty"):
+            description = self.port_selector.currentText().partition(" — ")[2]
+            self.dashboard_cable_status.setText(f"Kabel wykryty · {port_name}")
+            self.dashboard_cable_detail.setText(
+                f"{description or 'Port szeregowy dostępny'}. Sprawdź ECU osobnym zapytaniem DS2."
+            )
+
+    def _identify_ecu(self) -> None:
+        if self.identity_worker and self.identity_worker.isRunning():
+            return
+        if self.read_worker and self.read_worker.isRunning():
+            QMessageBox.information(self, "Odczyt w toku", "Poczekaj na zakończenie odczytu pamięci ECU.")
+            return
+        if self.live_worker and self.live_worker.isRunning():
+            QMessageBox.information(self, "Port jest zajęty", "Zatrzymaj logger przed identyfikacją ECU.")
+            return
+        port_name = self.port_selector.currentData()
+        if not port_name:
+            self.dashboard_id_detail.setText("Nie ma portu COM. Najpierw kliknij „Skanuj ponownie”.")
+            self._refresh_ports()
+            return
+
+        self.dashboard_identify_button.setEnabled(False)
+        self.dashboard_identify_button.setText("Odpytuję ECU…")
+        self.dashboard_ecu_tag.setText("IDENTYFIKACJA")
+        self.dashboard_ecu_tag.setObjectName("amberTag")
+        self.dashboard_ecu_tag.style().unpolish(self.dashboard_ecu_tag)
+        self.dashboard_ecu_tag.style().polish(self.dashboard_ecu_tag)
+        self.dashboard_id_detail.setText(f"Zapytanie DS2 9600 8E1 przez {port_name}. Bez zapisu do ECU.")
+        self.direct_identity_label.setText(f"Test identyfikacji DS2 · {port_name} · zapytanie tylko do odczytu")
+        self.identity_worker = EcuIdentifyWorker(port_name, self)
+        self.identity_worker.completed.connect(self._on_identity_result)
+        self.identity_worker.failed.connect(self._on_identity_failed)
+        self.identity_worker.finished.connect(self._on_identity_finished)
+        self.identity_worker.start()
+
+    def _on_identity_result(self, identity: Ds2Identity) -> None:
+        raw_fields = " · ".join(identity.fields) if identity.fields else "brak pól tekstowych"
+        if not identity.accepted:
+            message = f"ECU odpowiedziało kodem 0x{identity.acknowledgement:02X}; identyfikacja nie została zaakceptowana."
+            self.connection_badge.setText("●  ECU ODRZUCIŁO ID")
+            self.connection_badge.setProperty("connected", False)
+            self.dashboard_ecu_tag.setText("ECU ODRZUCIŁO")
+            self.dashboard_ecu_tag.setObjectName("amberTag")
+            self.dashboard_ecu_value.setText(message)
+            self.dashboard_id_detail.setText(f"Dane odpowiedzi: {raw_fields}")
+            self.direct_identity_label.setText(message)
+        else:
+            family = identity.ecu_family or "DME · rodzina nieustalona"
+            version = identity.firmware_version or "Wersja do potwierdzenia z BIN"
+            self.connection_badge.setText("●  ECU ODPOWIEDZIAŁO")
+            self.connection_badge.setProperty("connected", True)
+            self.dashboard_ecu_tag.setText("ECU ODPOWIEDZIAŁO")
+            self.dashboard_ecu_tag.setObjectName("greenTag")
+            self.dashboard_ecu_value.setText(f"{family} · {version}")
+            self.dashboard_id_detail.setText(
+                f"DS2 ACK i XOR poprawne · ECU ID {identity.ecu_number or '—'} · pola: {raw_fields}"
+            )
+            self.direct_identity_label.setText(
+                f"DS2 ECU-ID: {family} · {version} · ECU number {identity.ecu_number or 'nieznany'}\n"
+                f"Odpowiedź: {identity.raw_frame.hex(' ').upper()}\nPola: {raw_fields}"
+            )
+            if identity.ecu_family:
+                family_type = EcuType(identity.ecu_family)
+                index = self.ecu_selector.findData(family_type)
+                if index >= 0:
+                    self.ecu_selector.setCurrentIndex(index)
+                self.ms42_choice.setChecked(family_type == EcuType.MS42)
+                self.ms43_choice.setChecked(family_type == EcuType.MS43)
+            if identity.ecu_family and identity.firmware_version:
+                xdf_path = bundled_xdf_path(identity.ecu_family, identity.firmware_version)
+                if xdf_path is not None:
+                    try:
+                        definition = self.quickmods.load_definition(xdf_path)
+                    except (OSError, ValueError) as error:
+                        self.active_xdf_label.setText("XDF: błąd dopasowania")
+                        self.quick_xdf_label.setText(f"Nie udało się wczytać dopasowanego XDF: {error}")
+                    else:
+                        self.active_xdf_label.setText(f"XDF: {xdf_path.name}")
+                        self.quick_xdf_label.setText(
+                            f"{definition.title} · {len(definition.quick_mods)} przełączników · oczekiwanie na BIN"
+                        )
+                        self._refresh_quickmods()
+        self.dashboard_ecu_tag.style().unpolish(self.dashboard_ecu_tag)
+        self.dashboard_ecu_tag.style().polish(self.dashboard_ecu_tag)
+        self.connection_badge.style().unpolish(self.connection_badge)
+        self.connection_badge.style().polish(self.connection_badge)
+        self.statusBar().showMessage("Zakończono identyfikacyjne zapytanie DS2. Nie zapisano danych do ECU.")
+        if identity.accepted and identity.ecu_family:
+            self._ensure_family_adx(identity.ecu_family)
+
+    def _on_identity_failed(self, message: str) -> None:
+        self.connection_badge.setText("●  ECU NIE ODPOWIADA")
+        self.connection_badge.setProperty("connected", False)
+        self.connection_badge.style().unpolish(self.connection_badge)
+        self.connection_badge.style().polish(self.connection_badge)
+        self.dashboard_ecu_tag.setText("ECU NIE ODPOWIADA")
+        self.dashboard_ecu_tag.setObjectName("amberTag")
+        self.dashboard_ecu_tag.style().unpolish(self.dashboard_ecu_tag)
+        self.dashboard_ecu_tag.style().polish(self.dashboard_ecu_tag)
+        self.dashboard_ecu_value.setText("Nie uzyskano odpowiedzi identyfikacyjnej")
+        self.dashboard_id_detail.setText(message)
+        self.direct_identity_label.setText(message)
+        self.statusBar().showMessage("Test DS2 zakończony: interfejs i odpowiedź ECU są raportowane osobno.")
+
+    def _on_identity_finished(self) -> None:
+        self.dashboard_identify_button.setEnabled(True)
+        self.dashboard_identify_button.setText("Identyfikuj ECU po kablu")
+
+    def _ensure_family_adx(self, family: str) -> None:
+        if family in self.adx_families_ready:
+            return
+        if self.adx_family_worker and self.adx_family_worker.isRunning():
+            return
+        if not hasattr(self, "logger_status"):
+            return
+        self.logger_status.setText(f"Przygotowuję oficjalne ADX MS4X dla {family}…")
+        self.adx_family_worker = AdxFamilyDownloadWorker(family, self)
+        self.adx_family_worker.completed.connect(self._on_family_adx_ready)
+        self.adx_family_worker.failed.connect(self._on_family_adx_failed)
+        self.adx_family_worker.start()
+
+    def _on_family_adx_ready(self, result: AdxFamilyResult) -> None:
+        if result.available:
+            self.adx_families_ready.add(result.ecu_family)
+        ready = len(result.available)
+        total = ready + len(result.failures)
+        if result.failures:
+            self.logger_status.setText(
+                f"ADX {result.ecu_family}: dostępne {ready}/{total}. Wybierz pobraną definicję; "
+                "braki można ponowić w zakładce Datalogger."
+            )
+        else:
+            self.logger_status.setText(
+                f"ADX {result.ecu_family}: przygotowano {ready} oficjalne profile. "
+                "W Dataloggerze wybierz potwierdzony silnik i użyj pamięci offline."
+            )
+
+    def _on_family_adx_failed(self, message: str) -> None:
+        self.logger_status.setText(f"Nie udało się przygotować ADX z MS4X: {message}")
 
     def _start_direct_read(self) -> None:
         if self.read_worker and self.read_worker.isRunning():
@@ -808,6 +1263,18 @@ class MainWindow(QMainWindow):
             f"ECU: {identity.ecu} · HW {identity.hardware_number} · SW {identity.software_number} · "
             f"klucz DS2 {identity.dispatch_id} · BMW {identity.bmw_number}"
         )
+        self.dashboard_ecu_tag.setText("ECU ZIDENTYFIKOWANE")
+        self.dashboard_ecu_tag.setObjectName("greenTag")
+        self.dashboard_ecu_tag.style().unpolish(self.dashboard_ecu_tag)
+        self.dashboard_ecu_tag.style().polish(self.dashboard_ecu_tag)
+        self.dashboard_ecu_value.setText(
+            f"{identity.ecu} · HW {identity.hardware_number} · SW {identity.software_number}"
+        )
+        self.dashboard_id_detail.setText(f"BMW {identity.bmw_number} · klucz DS2 {identity.dispatch_id}")
+        self.connection_badge.setText("●  ECU ODPOWIEDZIAŁO")
+        self.connection_badge.setProperty("connected", True)
+        self.connection_badge.style().unpolish(self.connection_badge)
+        self.connection_badge.style().polish(self.connection_badge)
         self.statusBar().showMessage(f"Zidentyfikowano {identity.ecu}; rozpoczynam bezpieczny odczyt pamięci.")
 
     def _on_direct_read_completed(self, identity, binary_path: str, report_path: str) -> None:
@@ -888,6 +1355,9 @@ class MainWindow(QMainWindow):
             self.ecu_type = EcuType(selected)
         except (TypeError, ValueError):
             self.ecu_type = EcuType.UNKNOWN
+        if hasattr(self, "ms42_choice"):
+            self.ms42_choice.setChecked(self.ecu_type == EcuType.MS42)
+            self.ms43_choice.setChecked(self.ecu_type == EcuType.MS43)
         self._refresh_adx_catalog()
         if self.ecu_type == EcuType.UNKNOWN:
             self.statusBar().showMessage("Wybierz MS42 albo MS43 przed połączeniem.")
@@ -1448,11 +1918,15 @@ class MainWindow(QMainWindow):
         return item
 
     def closeEvent(self, event) -> None:
+        if self.identity_worker and self.identity_worker.isRunning():
+            self.identity_worker.wait(1800)
         if self.read_worker and self.read_worker.isRunning():
             self.read_worker.request_cancel()
             self.read_worker.wait(6000)
         if self.adx_download_worker and self.adx_download_worker.isRunning():
             self.adx_download_worker.wait(22000)
+        if self.adx_family_worker and self.adx_family_worker.isRunning():
+            self.adx_family_worker.wait(60000)
         if self.live_worker and self.live_worker.isRunning():
             self.live_worker.request_stop()
             self.live_worker.wait(1200)
@@ -1466,43 +1940,63 @@ class MainWindow(QMainWindow):
 def _apply_theme(app: QApplication) -> None:
     app.setStyle("Fusion")
     app.setStyleSheet(
-        "QWidget { background: #0b1220; color: #e6edf6; font-family: 'Segoe UI'; font-size: 10pt; }"
-        "QMainWindow { background: #0b1220; }"
-        "QFrame#hero { background: #111c2c; border: 1px solid #26354a; border-radius: 12px; }"
-        "QLabel#heroTitle { color: #f2f6fc; font-size: 23pt; font-weight: 750; letter-spacing: 1px; }"
-        "QLabel#heroSubtitle, QLabel#mutedLabel { color: #9baac0; }"
-        "QLabel#statusBadge { color: #d3dae5; background: #172335; border: 1px solid #33445c; border-radius: 14px; padding: 8px 13px; font-size: 9pt; font-weight: 700; }"
-        "QLabel#statusBadge[connected='true'] { color: #8df0bf; background: #102b27; border-color: #20694f; }"
-        "QFrame#toolbar, QFrame#surface, QGroupBox { background: #111b2b; border: 1px solid #25344a; border-radius: 10px; }"
+        "QWidget { background: #0b0e12; color: #edf2f7; font-family: 'Segoe UI'; font-size: 10pt; }"
+        "QMainWindow, QWidget#appRoot { background: #0b0e12; }"
+        "QLabel { background: transparent; }"
+        "QScrollArea#pageScroll { background: transparent; border: none; }"
+        "QScrollArea#pageScroll QWidget#qt_scrollarea_viewport { background: transparent; }"
+        "QFrame#sidebar { background: #0d1218; border-right: 1px solid #283443; }"
+        "QLabel#sideBrand { color: #f3f6fa; font-size: 18pt; font-weight: 900; letter-spacing: 2px; }"
+        "QLabel#sideSubtitle { color: #91a0b2; font-size: 7pt; letter-spacing: 2px; }"
+        "QLabel#sideFooter { color: #657487; font-size: 8pt; line-height: 1.5; }"
+        "QPushButton#navButton { background: transparent; color: #aab7c6; border: 1px solid transparent; border-radius: 8px; text-align: left; padding: 10px 9px; font-size: 9pt; font-weight: 600; }"
+        "QPushButton#navButton:hover { background: #18212b; color: #ffffff; }"
+        "QPushButton#navButton:checked { background: #202b38; color: #ffffff; border-color: #293747; }"
+        "QPushButton#navButton:checked { border-left: 3px solid #f28b25; padding-left: 7px; }"
+        "QFrame#hero { background: transparent; border: none; }"
+        "QLabel#heroTitle { color: #f2f6fc; font-size: 22pt; font-weight: 750; }"
+        "QLabel#heroSubtitle, QLabel#mutedLabel { color: #91a0b2; }"
+        "QLabel#statusBadge { color: #e0b778; background: #211b14; border: 1px solid #654a27; border-radius: 14px; padding: 8px 13px; font-size: 8pt; font-weight: 700; }"
+        "QLabel#statusBadge[connected='true'] { color: #8ee3b6; background: #153126; border-color: #285d48; }"
+        "QLabel#localBadge { color: #73d5a4; background: #153126; border: 1px solid #285d48; border-radius: 13px; padding: 7px 11px; font-size: 8pt; font-weight: 700; }"
+        "QFrame#toolbar, QFrame#surface, QGroupBox { background: #131922; border: 1px solid #283443; border-radius: 10px; }"
         "QGroupBox { margin-top: 10px; padding: 10px; font-weight: 650; }"
-        "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: #b7c8df; }"
-        "QFrame#metricCard { background: #111b2b; border: 1px solid #25344a; border-radius: 10px; }"
-        "QLabel#cardHeading { color: #8fa3bd; font-size: 8pt; font-weight: 700; letter-spacing: 1px; }"
+        "QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: #d3dce6; }"
+        "QFrame#metricCard { background: #131922; border: 1px solid #283443; border-radius: 10px; }"
+        "QLabel#cardHeading { color: #91a0b2; font-size: 8pt; font-weight: 700; letter-spacing: 1px; }"
         "QLabel#cardValue { color: #f2f6fc; font-size: 16pt; font-weight: 700; padding-top: 2px; }"
-        "QFrame#infoBanner { background: #122335; border: 1px solid #25465e; border-radius: 9px; }"
-        "QLabel#infoTitle { color: #7ec9ff; font-weight: 700; }"
-        "QLabel#codeNote { color: #a9bad0; background: #0d1624; border: 1px solid #202e41; border-radius: 7px; padding: 8px; font-family: Consolas; font-size: 9pt; }"
-        "QFrame#separator { color: #28374c; max-width: 1px; }"
-        "QTabWidget::pane { background: #0b1220; border: 1px solid #25344a; border-radius: 8px; top: -1px; }"
-        "QTabBar::tab { background: #101a2a; color: #9baac0; padding: 10px 18px; margin-right: 4px; border: 1px solid #1e2b3d; border-bottom: none; border-top-left-radius: 7px; border-top-right-radius: 7px; }"
-        "QTabBar::tab:selected { background: #17263a; color: #f3f7fc; border-color: #35658c; }"
-        "QPushButton { background: #1b2b40; color: #e6edf6; border: 1px solid #354b66; border-radius: 7px; padding: 8px 13px; font-weight: 600; }"
-        "QPushButton:hover { background: #243a55; border-color: #477aa4; }"
-        "QPushButton:pressed { background: #142438; }"
-        "QPushButton#primaryButton { color: #061521; background: #58b6ec; border-color: #6bc4f3; font-weight: 750; }"
-        "QPushButton#primaryButton:hover { background: #7ac8f3; }"
-        "QPushButton#secondaryButton { background: #172438; }"
-        "QPushButton#linkButton { background: transparent; color: #75c4f4; border-color: #233b52; }"
-        "QComboBox, QLineEdit { background: #0e1725; color: #e6edf6; border: 1px solid #33465e; border-radius: 6px; padding: 7px 9px; }"
+        "QLabel#cardValueSmall { color: #f2f6fc; font-size: 14pt; font-weight: 700; padding: 5px 0; }"
+        "QFrame#infoBanner { background: #17212b; border: 1px solid #334252; border-radius: 9px; }"
+        "QLabel#infoTitle { color: #f3a347; font-weight: 700; }"
+        "QFrame#localBanner { background: #153126; border: 1px solid #285d48; border-radius: 9px; }"
+        "QLabel#bannerText { color: #d8f1e4; }"
+        "QLabel#bannerTag, QLabel#greenTag { color: #73d5a4; background: #153126; border: 1px solid #285d48; border-radius: 12px; padding: 4px 9px; font-size: 8pt; font-weight: 700; }"
+        "QLabel#amberTag { color: #e8bb6d; background: #2b2318; border: 1px solid #6a5129; border-radius: 12px; padding: 4px 9px; font-size: 8pt; font-weight: 700; }"
+        "QLabel#sectionTitle { color: #f2f6fc; font-size: 12pt; font-weight: 700; }"
+        "QLabel#codeNote { color: #d5e0eb; background: #080d12; border: 1px solid #26313e; border-radius: 7px; padding: 8px; font-family: Consolas; font-size: 9pt; }"
+        "QFrame#separator { color: #283443; max-width: 1px; }"
+        "QPushButton { background: #202c39; color: #e6edf6; border: 1px solid #3b4a5b; border-radius: 7px; padding: 8px 13px; font-weight: 600; }"
+        "QPushButton:hover { background: #263545; border-color: #62758a; }"
+        "QPushButton:pressed { background: #141c25; }"
+        "QPushButton#primaryButton { color: #17120c; background: #f28b25; border-color: #f28b25; font-weight: 750; }"
+        "QPushButton#primaryButton:hover { background: #ff9f3f; border-color: #ff9f3f; }"
+        "QPushButton#secondaryButton { background: #202c39; }"
+        "QPushButton#linkButton { background: transparent; color: #f2a04b; border-color: #3b4a5b; }"
+        "QPushButton#ecuChoice { text-align: left; white-space: pre-line; background: #0d141c; border: 1px solid #283443; border-radius: 9px; padding: 12px; min-height: 57px; font-size: 10pt; font-weight: 700; }"
+        "QPushButton#ecuChoice:hover { border-color: #a9692b; background: #171d23; }"
+        "QPushButton#ecuChoice:checked { border-color: #f28b25; background: #241a12; }"
+        "QPushButton#actionCard { text-align: left; background: #19222d; border: 1px solid #334252; border-radius: 9px; padding: 13px; min-height: 57px; font-weight: 700; }"
+        "QPushButton#actionCard:hover { border-color: #f28b25; background: #202a35; }"
+        "QComboBox, QLineEdit { background: #0d141c; color: #eaf0f6; border: 1px solid #334252; border-radius: 6px; padding: 7px 9px; }"
         "QComboBox::drop-down { border: none; width: 22px; }"
-        "QComboBox QAbstractItemView { background: #121e2f; color: #e6edf6; selection-background-color: #285276; }"
-        "QTableWidget { background: #0e1725; alternate-background-color: #121d2c; border: 1px solid #26364b; border-radius: 7px; gridline-color: #202e41; selection-background-color: #244b6a; }"
-        "QHeaderView::section { color: #b8c7d9; background: #172438; border: none; border-bottom: 1px solid #2e4058; padding: 8px; font-weight: 700; }"
+        "QComboBox QAbstractItemView { background: #131922; color: #edf2f7; selection-background-color: #35485b; }"
+        "QTableWidget { background: #0d141c; alternate-background-color: #131922; border: 1px solid #283443; border-radius: 7px; gridline-color: #222c37; selection-background-color: #2a3947; }"
+        "QHeaderView::section { color: #c7d1dc; background: #19222d; border: none; border-bottom: 1px solid #334252; padding: 8px; font-weight: 700; }"
         "QCheckBox { spacing: 8px; }"
         "QCheckBox::indicator { width: 15px; height: 15px; }"
-        "QScrollBar:vertical { background: #0b1220; width: 12px; }"
-        "QScrollBar::handle:vertical { background: #304158; min-height: 25px; border-radius: 5px; }"
-        "QStatusBar { color: #a9bad0; background: #0b1220; border-top: 1px solid #1c2a3a; }"
+        "QScrollBar:vertical { background: #0b0e12; width: 10px; }"
+        "QScrollBar::handle:vertical { background: #3a4653; min-height: 25px; border-radius: 5px; }"
+        "QStatusBar { color: #a9b5c2; background: #0b0e12; border-top: 1px solid #202a34; }"
     )
 
 

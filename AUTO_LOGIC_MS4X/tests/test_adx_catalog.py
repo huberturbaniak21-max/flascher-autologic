@@ -7,6 +7,8 @@ from autologic_ms4x.services.adx_catalog import (
     MAX_ADX_DOWNLOAD_BYTES,
     catalog_entries,
     download_adx,
+    ensure_family_adx,
+    get_catalog_entry,
     load_cached_adx,
 )
 
@@ -106,3 +108,29 @@ def test_download_rejects_oversized_and_external_redirects(tmp_path):
 def test_unknown_definition_key_is_not_downloaded(tmp_path):
     with pytest.raises(ValueError, match="Nieznana definicja loggera MS4X"):
         download_adx("unknown", tmp_path, opener=lambda *_args, **_kwargs: FakeResponse(ADX_XML))
+
+
+def test_family_detection_caches_all_profiles_without_guessing_engine(monkeypatch):
+    calls = []
+
+    def cached(key):
+        if key == "ms43_m54b22_v2_9":
+            return type("Cached", (), {"entry": get_catalog_entry(key), "from_cache": True})()
+        raise FileNotFoundError(key)
+
+    def download(key):
+        calls.append(key)
+        return type("Downloaded", (), {"entry": get_catalog_entry(key), "from_cache": False})()
+
+    monkeypatch.setattr("autologic_ms4x.services.adx_catalog.load_cached_adx", cached)
+    monkeypatch.setattr("autologic_ms4x.services.adx_catalog.download_adx", download)
+    result = ensure_family_adx("MS43")
+
+    assert result.ecu_family == "MS43"
+    assert [item.entry.engine for item in result.available] == [
+        "M54B22",
+        "M54B25",
+        "M54B30",
+    ]
+    assert calls == ["ms43_m54b25_v2_9", "ms43_m54b30_v2_9"]
+    assert result.failures == ()

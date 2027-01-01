@@ -49,6 +49,13 @@ class DownloadedAdx:
     from_cache: bool
 
 
+@dataclass(frozen=True)
+class AdxFamilyResult:
+    ecu_family: str
+    available: tuple[DownloadedAdx, ...]
+    failures: tuple[tuple[str, str], ...]
+
+
 ADX_CATALOG: tuple[AdxCatalogEntry, ...] = (
     AdxCatalogEntry(
         "ms42_m54tub25_v1_7",
@@ -210,3 +217,29 @@ def load_cached_adx(
         size_bytes=len(data),
         from_cache=True,
     )
+
+
+def ensure_family_adx(ecu_family: str) -> AdxFamilyResult:
+    """Cache every official ADX candidate for a detected ECU family.
+
+    The application can identify the ECU family but cannot safely infer the
+    engine variant from every OSID. It therefore downloads the verified family
+    catalog and leaves the exact engine choice to the user.
+    """
+    family = ecu_family.strip().upper()
+    entries = catalog_entries(family)
+    if not entries:
+        raise ValueError(f"Brak zweryfikowanych definicji ADX dla {family}.")
+    available: list[DownloadedAdx] = []
+    failures: list[tuple[str, str]] = []
+    for entry in entries:
+        try:
+            result = load_cached_adx(entry.key)
+        except (OSError, ValueError):
+            try:
+                result = download_adx(entry.key)
+            except Exception as error:
+                failures.append((entry.label, str(error)))
+                continue
+        available.append(result)
+    return AdxFamilyResult(family, tuple(available), tuple(failures))
