@@ -98,7 +98,6 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         self.statusBar().showMessage("Gotowy. Podłącz K+DCAN, a AUTO_LOGIC zidentyfikuje i odczyta ECU.")
-        self._refresh_ports()
         self._refresh_flasher_summary()
         self._refresh_simulator()
 
@@ -1313,6 +1312,7 @@ def main() -> int:
     _apply_theme(app)
     window = MainWindow()
     window.show()
+    QTimer.singleShot(150, window._refresh_ports)
     return app.exec()
 
 
