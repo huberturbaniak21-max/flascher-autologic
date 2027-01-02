@@ -54,6 +54,7 @@ class AdxFamilyResult:
     ecu_family: str
     available: tuple[DownloadedAdx, ...]
     failures: tuple[tuple[str, str], ...]
+    common_protocol: bool = False
 
 
 ADX_CATALOG: tuple[AdxCatalogEntry, ...] = (
@@ -105,6 +106,17 @@ def catalog_entries(ecu_family: str | None = None) -> tuple[AdxCatalogEntry, ...
         return ADX_CATALOG
     family = ecu_family.strip().upper()
     return tuple(entry for entry in ADX_CATALOG if entry.ecu_family == family)
+
+
+def supported_extended_adx_version(ecu_family: str, software_number: str | None) -> str | None:
+    """Return an ADX generation only for firmware compatibility stated by MS4X."""
+    normalized = "".join(char for char in (software_number or "").upper() if char.isalnum())
+    family = ecu_family.strip().upper()
+    if family == "MS42" and any(version in normalized for version in ("0110C6", "0110C7")):
+        return "v1.7"
+    if family == "MS43" and "430069" in normalized:
+        return "v2.9"
+    return None
 
 
 def get_catalog_entry(key: str) -> AdxCatalogEntry:
@@ -222,9 +234,10 @@ def load_cached_adx(
 def ensure_family_adx(ecu_family: str) -> AdxFamilyResult:
     """Cache every official ADX candidate for a detected ECU family.
 
-    The application can identify the ECU family but cannot safely infer the
-    engine variant from every OSID. It therefore downloads the verified family
-    catalog and leaves the exact engine choice to the user.
+    The application cannot safely infer every engine variant from OSID. It
+    therefore downloads the verified family catalog and compares parsed DS2
+    frames, channels, equations, and lookup tables before enabling automatic
+    shared-profile selection.
     """
     family = ecu_family.strip().upper()
     entries = catalog_entries(family)
@@ -242,4 +255,42 @@ def ensure_family_adx(ecu_family: str) -> AdxFamilyResult:
                 failures.append((entry.label, str(error)))
                 continue
         available.append(result)
-    return AdxFamilyResult(family, tuple(available), tuple(failures))
+    complete = len(available) == len(entries) and not failures
+    return AdxFamilyResult(
+        family,
+        tuple(available),
+        tuple(failures),
+        common_protocol=complete and profiles_share_protocol(available),
+    )
+
+
+def profiles_share_protocol(profiles: tuple[DownloadedAdx, ...] | list[DownloadedAdx]) -> bool:
+    """Check whether a family’s engine-specific files decode the same DS2 stream.
+
+    The label on an ADX may name an engine variant even when the actual request,
+    channel offsets and conversion equations are identical. In that case the
+    application can select one verified family definition without guessing the
+    vehicle engine. If any parsed protocol or channel differs, leave selection
+    to the user.
+    """
+    if len(profiles) < 2:
+        return False
+    try:
+        definitions = [AdxDefinition.load(profile.path) for profile in profiles]
+    except (AttributeError, OSError, ValueError):
+        return False
+
+    def signature(definition: AdxDefinition) -> tuple[object, ...]:
+        return (
+            definition.initial_baud,
+            definition.parity,
+            definition.connect,
+            definition.monitor,
+            definition.disconnect,
+            definition.values,
+            definition.bitmasks,
+            tuple(sorted(definition.lookup_tables.items())),
+        )
+
+    first = signature(definitions[0])
+    return all(signature(definition) == first for definition in definitions[1:])

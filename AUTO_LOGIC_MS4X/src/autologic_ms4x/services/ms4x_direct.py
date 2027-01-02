@@ -49,6 +49,7 @@ class ReadResult:
     identity: EcuIdentity
     image: bytes
     read_bytes: int
+    session_warnings: tuple[str, ...] = ()
 
 
 class ReadCancelled(RuntimeError):
@@ -155,6 +156,7 @@ class MS4xReadOnlySession:
         self._port_factory = port_factory or serial.Serial
         self.port: serial.Serial | None = None
         self.baudrate = 9600
+        self.session_warnings: list[str] = []
 
     def connect(self) -> None:
         if self.port is not None and self.port.is_open:
@@ -168,6 +170,8 @@ class MS4xReadOnlySession:
             timeout=0.05,
             write_timeout=1.0,
         )
+        self.baudrate = 9600
+        self.session_warnings.clear()
         try:
             self.port.dtr = False
             self.port.rts = False
@@ -185,6 +189,41 @@ class MS4xReadOnlySession:
                 port.close()
 
     def identify(self) -> EcuIdentity:
+        try:
+            return self._identify_at_current_baud()
+        except Ds2ProtocolError as initial_error:
+            if self.baudrate != 9600 or "ECU nie odesłało ramki DS2" not in str(initial_error):
+                raise
+
+        # A previous interrupted read/logger session can leave the ECU on one
+        # of MS4X's documented temporary rates. Probe only with read-only IDENT
+        # requests, then ask the ECU to restore its default rate after a reply.
+        assert self.port is not None
+        fallback_errors: list[str] = []
+        for fallback_baud in (38400, 125000):
+            self.port.baudrate = fallback_baud
+            self.baudrate = fallback_baud
+            try:
+                identity = self._identify_at_current_baud()
+            except Exception as error:
+                fallback_errors.append(f"{fallback_baud}: {error}")
+                continue
+            try:
+                self._switch_baud(9600)
+            except Exception as error:
+                self.session_warnings.append(
+                    f"ECU odpowiedziało przy {fallback_baud} baud, ale nie potwierdziło powrotu do 9600: {error}"
+                )
+            return identity
+
+        self.port.baudrate = 9600
+        self.baudrate = 9600
+        detail = "; ".join(fallback_errors)
+        raise Ds2ProtocolError(
+            f"{initial_error} Próba identyfikacji przy znanych prędkościach DS2 również nie powiodła się: {detail}"
+        ) from initial_error
+
+    def _identify_at_current_baud(self) -> EcuIdentity:
         ident_payload = self._request(b"\x00")
         if not ident_payload or ident_payload[0] != DS2_STATUS_OK:
             raise Ds2ProtocolError("Brak poprawnej odpowiedzi na IDENT.")
@@ -219,32 +258,47 @@ class MS4xReadOnlySession:
         # This command changes only the transient DS2 link rate.
         self._switch_baud(38400)
 
-        for region_index, (ecu_address, region_length, bin_offset) in enumerate(regions, start=1):
-            if on_progress:
-                on_progress(ReadProgress("read", f"Czytam obszar {region_index}/{len(regions)} ECU 0x{ecu_address:05X}" , completed, total))
-            position = 0
-            while position < region_length:
-                if is_cancelled and is_cancelled():
-                    raise ReadCancelled("Odczyt przerwany przez użytkownika.")
-                chunk_size = min(READ_BLOCK_SIZE, region_length - position)
-                chunk = self._read_memory(ecu_address + position, chunk_size)
-                if len(chunk) != chunk_size:
-                    raise Ds2ProtocolError(
-                        f"ECU zwróciło {len(chunk)} bajtów, oczekiwano {chunk_size}."
-                    )
-                start = bin_offset + position
-                image[start : start + chunk_size] = chunk
-                position += chunk_size
-                completed += chunk_size
+        try:
+            for region_index, (ecu_address, region_length, bin_offset) in enumerate(regions, start=1):
                 if on_progress:
-                    percent = completed * 100 // total
-                    if percent != last_percent:
-                        on_progress(
-                            ReadProgress("read", f"Odczytano {completed:,} z {total:,} B", completed, total)
+                    on_progress(ReadProgress("read", f"Czytam obszar {region_index}/{len(regions)} ECU 0x{ecu_address:05X}", completed, total))
+                position = 0
+                while position < region_length:
+                    if is_cancelled and is_cancelled():
+                        raise ReadCancelled("Odczyt przerwany przez użytkownika.")
+                    chunk_size = min(READ_BLOCK_SIZE, region_length - position)
+                    chunk = self._read_memory(ecu_address + position, chunk_size)
+                    if len(chunk) != chunk_size:
+                        raise Ds2ProtocolError(
+                            f"ECU zwróciło {len(chunk)} bajtów, oczekiwano {chunk_size}."
                         )
-                        last_percent = percent
+                    start = bin_offset + position
+                    image[start : start + chunk_size] = chunk
+                    position += chunk_size
+                    completed += chunk_size
+                    if on_progress:
+                        percent = completed * 100 // total
+                        if percent != last_percent:
+                            on_progress(
+                                ReadProgress("read", f"Odczytano {completed:,} z {total:,} B", completed, total)
+                            )
+                            last_percent = percent
+        finally:
+            if self.baudrate != 9600:
+                try:
+                    self._switch_baud(9600)
+                except Exception as error:
+                    warning = f"Nie udało się potwierdzić powrotu DS2 do 9600 baud: {error}"
+                    self.session_warnings.append(warning)
+                    if on_progress:
+                        on_progress(ReadProgress("warning", warning, completed, total))
 
-        return ReadResult(identity=identity, image=bytes(image), read_bytes=total)
+        return ReadResult(
+            identity=identity,
+            image=bytes(image),
+            read_bytes=total,
+            session_warnings=tuple(self.session_warnings),
+        )
 
     def _switch_baud(self, target_baud: int) -> None:
         if target_baud == self.baudrate:
@@ -277,22 +331,43 @@ class MS4xReadOnlySession:
             raise Ds2ProtocolError(f"ECU zwróciło {len(data)} bajtów, oczekiwano {size}.")
         return data
 
+    def read_dtc_raw(self) -> bytes:
+        """Read the MS43 DS2 fault response without interpreting its records.
+
+        The documented request is DS2 payload ``04 01``. Only the positive
+        response payload is returned; the UI presents it as raw bytes because
+        no verified MS42/MS43 record decoder is bundled.
+        """
+        response = self._request(b"\x04\x01", timeout=3.0)
+        if not response or response[0] != DS2_STATUS_OK:
+            status = response[0] if response else None
+            raise Ds2ProtocolError(f"ECU odmówiło odczytu DTC (status {status!r}).")
+        return response[1:]
+
     def _request(self, payload: bytes, *, timeout: float = 1.0) -> bytes:
-        """Allow only the four documented read/session opcodes."""
-        if not payload or payload[0] not in (0x00, 0x0D, 0x06, 0x91):
+        """Allow only documented read/session opcodes and the exact DTC read."""
+        if not payload or payload[0] not in (0x00, 0x04, 0x0D, 0x06, 0x91):
             raise ValueError("Zablokowano nieodczytową komendę DS2.")
+        if payload[0] == 0x04 and payload != b"\x04\x01":
+            raise ValueError("Dla diagnostyki dozwolona jest tylko potwierdzona komenda odczytu DTC 04 01.")
         if payload[0] == 0x06 and len(payload) != 6:
             raise ValueError("Nieprawidłowy format komendy odczytu pamięci.")
         if payload[0] == 0x91 and len(payload) != 5:
             raise ValueError("Nieprawidłowy format komendy zmiany prędkości DS2.")
         last_error: Exception | None = None
-        for attempt in range(8):
+        attempts = 3 if payload[0] in (0x00, 0x0D) else 8
+        for attempt in range(attempts):
             if attempt:
                 time.sleep(0.03 * attempt)
             try:
                 return self._exchange(payload, timeout=timeout)
             except (TimeoutError, Ds2ProtocolError, serial.SerialException) as error:
                 last_error = error
+        if isinstance(last_error, TimeoutError) and "nagłówka DS2" in str(last_error):
+            raise Ds2ProtocolError(
+                "Interfejs USB i port COM działają, ale ECU nie odesłało ramki DS2 po zapytaniu. "
+                "Sprawdź zasilanie i masę sterownika, zapłon/IGN, linię K oraz to, czy inny program nie trzyma sesji."
+            ) from last_error
         raise Ds2ProtocolError(f"Brak prawidłowej odpowiedzi ECU: {last_error}") from last_error
 
     def _exchange(self, payload: bytes, *, timeout: float) -> bytes:

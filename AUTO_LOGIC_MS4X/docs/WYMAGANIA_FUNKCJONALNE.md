@@ -31,8 +31,9 @@ AUTO_LOGIC samo identyfikuje MS42/MS43 i czyta BIN przez port COM FTDI/K+DCAN. O
 
 ## Diagnostyka i adaptacje
 
-- Odczyt/kasowanie DTC i reset adaptacji są dostępne przez opcjonalne otwarcie MS4X Flasher.
-- AUTO_LOGIC nie wysyła własnych komend DTC ani procedur adaptacji bez sprawdzonego mapowania.
+- Odczyt surowej odpowiedzi DTC działa przez DS2 `04 01` dla MS43; potwierdzono go na podłączonym sterowniku.
+- Kasowanie DTC i reset adaptacji nie są aktywne, ponieważ dla MS42/MS43 nie ma w projekcie potwierdzonej, niezależnej sekwencji DS2.
+- AUTO_LOGIC nie przypisuje kodów, opisów ani statusów do surowej odpowiedzi bez dekodera potwierdzonego dla konkretnego ECU.
 - Kasowanie DTC i reset adaptacji zmieniają stan ECU i wymagają osobnej decyzji użytkownika.
 - Statusy I/O nie są deklarowane bez mapowania dla konkretnego ECU i software.
 
@@ -44,7 +45,8 @@ AUTO_LOGIC samo identyfikuje MS42/MS43 i czyta BIN przez port COM FTDI/K+DCAN. O
 | Pełny BIN | 512 KiB; live nie testowany | 512 KiB | Live MS43: 507 904 B z ECU, obraz 524 288 B |
 | OSID/XDF | XDF MS42 0110C6 do ręcznego wyboru | XDF wybierany po sześciu bajtach pola `0x70042` | Live odczyt potwierdził MS43 430069 i dopasował oficjalny XDF |
 | Logger ADX/DS2 | Wymaga pasującego ADX; extended ADX wymaga patcha | Wymaga pasującego ADX; extended ADX wymaga patcha | Testy offline; test live zależy od zgodnego ADX użytkownika |
-| Odczyt/kasowanie DTC | MS4X Flasher | MS4X Flasher | Funkcja zewnętrzna; nie zmienia transportu BIN |
+| Surowy odczyt DTC | Niewłączony | DS2 04 01 | Live MS43 odpowiedziało A0; bajty są pokazane bez dekodowania |
+| Kasowanie DTC | Niedostępne | Niedostępne | Brak potwierdzonej komendy kasowania |
 | Adaptacje | MS4X Flasher | MS4X Flasher | Funkcja zewnętrzna; nie uruchamia się automatycznie |
 | Zapis BIN do ECU | Nieobsługiwany | Nieobsługiwany | Brak komend zapisu |
 

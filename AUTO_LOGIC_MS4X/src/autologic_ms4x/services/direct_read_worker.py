@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from autologic_ms4x.services.ms4x_direct import (
     ReadProgress,
 )
 from autologic_ms4x.services.official_definitions import detect_firmware_version
+from autologic_ms4x.services.ds2 import available_serial_ports, prioritize_serial_ports
 
 
 class DirectReadWorker(QThread):
@@ -112,23 +114,82 @@ class DirectIdentifyWorker(QThread):
     port_selected = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, port_name: str | list[str], parent=None):
+    def __init__(
+        self,
+        port_name: str | list[str],
+        parent=None,
+        *,
+        port_provider=None,
+        session_factory=None,
+        retry_delay_seconds: float = 0.25,
+    ):
         super().__init__(parent)
         self.port_names = [port_name] if isinstance(port_name, str) else list(dict.fromkeys(port_name))
+        self.port_provider = port_provider or available_serial_ports
+        self.session_factory = session_factory or MS4xReadOnlySession
+        self.retry_delay_seconds = max(0.0, retry_delay_seconds)
+
+    def run(self) -> None:
+        failures: list[str] = []
+        candidates = list(self.port_names)
+        for scan in range(2):
+            for port_name in candidates:
+                session = self.session_factory(port_name)
+                try:
+                    session.connect()
+                    identity = session.identify()
+                    self.port_selected.emit(port_name)
+                    self.completed.emit(identity)
+                    return
+                except Exception as error:
+                    failures.append(f"{port_name}: {error}")
+                finally:
+                    session.close()
+            if scan == 0:
+                # A K+DCAN unplug/replug can create a new COM number or leave
+                # the adapter/ECU in a stale session. Re-enumerate and reopen
+                # every candidate once before reporting a final failure.
+                try:
+                    refreshed = [name for name, _description in prioritize_serial_ports(self.port_provider())]
+                except Exception:
+                    refreshed = []
+                candidates = list(dict.fromkeys([*refreshed, *self.port_names]))
+                if self.retry_delay_seconds:
+                    time.sleep(self.retry_delay_seconds)
+        detail = " | ".join(failures) if failures else "Nie wykryto portu szeregowego."
+        self.failed.emit(f"Identyfikacja DS2 nie powiodła się na wykrytych portach: {detail}")
+
+
+class DtcReadWorker(QThread):
+    """Read raw DTC response from the live-tested MS43 DS2 path."""
+
+    completed = Signal(object, str, object)
+    port_selected = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, port_name: str | list[str], parent=None, *, session_factory=None):
+        super().__init__(parent)
+        self.port_names = [port_name] if isinstance(port_name, str) else list(dict.fromkeys(port_name))
+        self.session_factory = session_factory or MS4xReadOnlySession
 
     def run(self) -> None:
         failures: list[str] = []
         for port_name in self.port_names:
-            session = MS4xReadOnlySession(port_name)
+            session = self.session_factory(port_name)
             try:
                 session.connect()
                 identity = session.identify()
+                if identity.ecu != "MS43":
+                    raise ValueError(
+                        "Odczyt DTC 04 01 jest obecnie włączony tylko dla MS43; MS42 pozostaje zablokowany."
+                    )
+                raw_response = session.read_dtc_raw()
                 self.port_selected.emit(port_name)
-                self.completed.emit(identity)
+                self.completed.emit(identity, port_name, raw_response)
                 return
             except Exception as error:
                 failures.append(f"{port_name}: {error}")
             finally:
                 session.close()
         detail = " | ".join(failures) if failures else "Nie wykryto portu szeregowego."
-        self.failed.emit(f"Identyfikacja DS2 nie powiodła się na wykrytych portach: {detail}")
+        self.failed.emit(f"Odczyt DTC nie powiódł się na wykrytych portach: {detail}")

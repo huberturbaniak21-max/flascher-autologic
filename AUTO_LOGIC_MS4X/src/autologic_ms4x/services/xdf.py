@@ -45,12 +45,29 @@ class XdfConstant:
 
 
 @dataclass(frozen=True)
+class XdfPatchEntry:
+    name: str
+    address: int
+    patch_data: bytes
+    base_data: bytes | None
+
+
+@dataclass(frozen=True)
+class XdfPatch:
+    key: str
+    title: str
+    description: str
+    entries: tuple[XdfPatchEntry, ...]
+
+
+@dataclass(frozen=True)
 class XdfDefinition:
     path: Path
     title: str
     base_offset: int
     expected_size: int | None
     constants: tuple[XdfConstant, ...]
+    patches: tuple[XdfPatch, ...] = ()
 
     @property
     def quick_mods(self) -> tuple[XdfConstant, ...]:
@@ -192,9 +209,44 @@ def load_xdf(path: str | Path) -> XdfDefinition:
             )
         )
 
+    patches: list[XdfPatch] = []
+    for element in _children(root, "XDFPATCH"):
+        patch_entries: list[XdfPatchEntry] = []
+        for entry in _children(element, "XDFPATCHENTRY"):
+            try:
+                address = _parse_int(_attribute(entry, "address"), -1)
+                size = _parse_int(_attribute(entry, "datasize"), 0)
+                patch_data = bytes.fromhex(_attribute(entry, "patchdata") or "")
+                base_text = _attribute(entry, "basedata")
+                base_data = bytes.fromhex(base_text) if base_text else None
+            except ValueError:
+                continue
+            if address < 0 or size <= 0 or len(patch_data) < size:
+                continue
+            if base_data is not None and len(base_data) < size:
+                continue
+            patch_entries.append(
+                XdfPatchEntry(
+                    name=_attribute(entry, "name") or "Wpis patcha",
+                    address=address,
+                    patch_data=patch_data[:size],
+                    base_data=base_data[:size] if base_data is not None else None,
+                )
+            )
+        if patch_entries:
+            title_text = _child_text(element, "title") or _attribute(element, "uniqueid") or "Patch XDF"
+            patches.append(
+                XdfPatch(
+                    key=title_text,
+                    title=title_text,
+                    description=_child_text(element, "description") or "",
+                    entries=tuple(patch_entries),
+                )
+            )
+
     if not constants:
         raise ValueError("XDF nie zawiera obsługiwanych stałych skalarnych.")
-    return XdfDefinition(source, title, base_offset, expected_size, tuple(constants))
+    return XdfDefinition(source, title, base_offset, expected_size, tuple(constants), tuple(patches))
 
 
 def verify_image_size(definition: XdfDefinition, image: bytes | bytearray) -> None:

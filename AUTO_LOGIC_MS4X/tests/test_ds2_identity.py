@@ -159,6 +159,47 @@ def test_auto_identification_tries_discovered_ports_until_ecu_answers(monkeypatc
     assert result == [identity]
 
 
+def test_direct_identification_rescans_after_disconnect_and_retries_new_com(monkeypatch):
+    opened = []
+    closed = []
+    identity = object()
+
+    class FakeSession:
+        def __init__(self, port_name):
+            self.port_name = port_name
+            opened.append(port_name)
+
+        def connect(self):
+            pass
+
+        def identify(self):
+            if self.port_name == "COM3":
+                raise TimeoutError("brak odpowiedzi po ponownym podłączeniu")
+            return identity
+
+        def close(self):
+            closed.append(self.port_name)
+
+    monkeypatch.setattr(direct_read_worker.time, "sleep", lambda _delay: None)
+    worker = direct_read_worker.DirectIdentifyWorker(
+        ["COM3"],
+        port_provider=lambda: [("COM17", "FTDI K+DCAN")],
+        session_factory=FakeSession,
+        retry_delay_seconds=0,
+    )
+    selected = []
+    result = []
+    worker.port_selected.connect(selected.append)
+    worker.completed.connect(result.append)
+
+    worker.run()
+
+    assert opened == ["COM3", "COM17"]
+    assert closed == ["COM3", "COM17"]
+    assert selected == ["COM17"]
+    assert result == [identity]
+
+
 def test_full_read_does_not_probe_other_ports_after_ecu_identity(monkeypatch):
     opened = []
 

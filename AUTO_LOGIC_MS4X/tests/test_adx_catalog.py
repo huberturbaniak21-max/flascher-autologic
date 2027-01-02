@@ -10,6 +10,9 @@ from autologic_ms4x.services.adx_catalog import (
     ensure_family_adx,
     get_catalog_entry,
     load_cached_adx,
+    profiles_share_protocol,
+    DownloadedAdx,
+    supported_extended_adx_version,
 )
 
 
@@ -134,3 +137,33 @@ def test_family_detection_caches_all_profiles_without_guessing_engine(monkeypatc
     ]
     assert calls == ["ms43_m54b25_v2_9", "ms43_m54b30_v2_9"]
     assert result.failures == ()
+
+
+def test_family_profiles_are_auto_selectable_only_when_protocol_matches(tmp_path):
+    first = tmp_path / "m54b22.adx"
+    second = tmp_path / "m54b25.adx"
+    changed = tmp_path / "m54b30.adx"
+    first.write_bytes(ADX_XML)
+    second.write_bytes(ADX_XML)
+    changed.write_bytes(ADX_XML.replace(b"12050BB0AC", b"12050BB0AD"))
+
+    def profile(key, path):
+        return DownloadedAdx(get_catalog_entry(key), path, "test", path.stat().st_size, True)
+
+    matching = [
+        profile("ms43_m54b22_v2_9", first),
+        profile("ms43_m54b25_v2_9", second),
+    ]
+    different = [matching[0], profile("ms43_m54b30_v2_9", changed)]
+
+    assert profiles_share_protocol(matching)
+    assert not profiles_share_protocol(different)
+
+
+def test_extended_adx_is_scoped_to_officially_supported_software():
+    assert supported_extended_adx_version("MS42", "0110C6") == "v1.7"
+    assert supported_extended_adx_version("MS42", "0110C7") == "v1.7"
+    assert supported_extended_adx_version("MS42", "0110AD") is None
+    assert supported_extended_adx_version("MS43", "7545150A43006900") == "v2.9"
+    for version in ("430037", "430055", "430056", "430064", "430066"):
+        assert supported_extended_adx_version("MS43", f"7551615A{version}") is None

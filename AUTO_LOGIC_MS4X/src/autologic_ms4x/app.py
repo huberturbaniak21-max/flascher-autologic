@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -45,15 +45,22 @@ from autologic_ms4x.services.adx_catalog import (
     ensure_family_adx,
     get_catalog_entry,
     load_cached_adx,
+    supported_extended_adx_version,
 )
 from autologic_ms4x.services.live_logger import LiveLoggerWorker
-from autologic_ms4x.services.direct_read_worker import DirectIdentifyWorker, DirectReadWorker
+from autologic_ms4x.services.direct_read_worker import DirectIdentifyWorker, DirectReadWorker, DtcReadWorker
 from autologic_ms4x.services.ms4x_direct import ReadProgress
-from autologic_ms4x.services.official_definitions import bundled_xdf_path, detect_firmware_version
+from autologic_ms4x.services.checksum import ChecksumError, correct_checksums, inspect_checksums
+from autologic_ms4x.services.official_definitions import (
+    bundled_patchlist_path,
+    bundled_xdf_path,
+    detect_firmware_version,
+    detect_identity_firmware,
+)
 from autologic_ms4x.services.logger import ParameterLogger
 from autologic_ms4x.services.quickmods import QuickModsWorkspace
 from autologic_ms4x.services.ds2 import available_serial_ports, prioritize_serial_ports
-from autologic_ms4x.services.xdf import sha256_file
+from autologic_ms4x.services.xdf import load_xdf, sha256_file
 
 
 def _hide_private_console() -> None:
@@ -75,6 +82,144 @@ def _hide_private_console() -> None:
 
 
 _hide_private_console()
+
+
+_QUICKMOD_TITLES_PL = {
+    "c_conf_aj_maf": "Źródło sygnału obciążenia dla adaptacji",
+    "c_conf_bts": "Logika sygnału przełącznika pedału hamulca",
+    "c_conf_can_cal": "Kalibracja komunikacji CAN",
+    "c_conf_cat": "Konfiguracja sond lambda i katalizatorów",
+    "c_conf_cha_cdn_bat": "Kompensacja ładowania alternatora",
+    "c_conf_cru_main_swi": "Główny przełącznik tempomatu",
+    "c_conf_dmtl": "Diagnostyka szczelności zbiornika paliwa (DMTL)",
+    "c_conf_ecf": "Elektryczny wentylator chłodnicy",
+    "c_conf_ef": "Klapa wydechu",
+    "c_conf_eobd": "Raportowanie dystansu z aktywną kontrolką MIL (EOBD)",
+    "c_conf_lam_sav_diag": "Diagnostyka sond lambda dla zaworu układu powietrza wtórnego",
+    "c_conf_mil": "Kontrolka silnika (MIL) · konfiguracja z nadzorem sond",
+    "c_conf_mil_eu2": "Kontrolka silnika (MIL) · konfiguracja bez nadzoru sond",
+    "c_conf_n_hys_puc": "Reakcja odcięcia paliwa · skrzynia manualna",
+    "c_conf_n_hys_puc_dri": "Reakcja odcięcia paliwa · skrzynia automatyczna",
+    "c_conf_sap": "Pompa powietrza wtórnego (SAP)",
+    "c_conf_sav_diag": "Diagnostyka zaworu powietrza wtórnego",
+    "c_conf_tco_ex": "Diagnostyka termostatu na podstawie temperatury chłodnicy",
+    "c_conf_teg": "Czujniki temperatury spalin",
+    "c_conf_tipr_end": "Wtrysk wstępny podczas synchronizacji rozruchu",
+    "c_conf_tq_lim_gear": "Ogranicznik momentu na pierwszym biegu",
+    "c_conf_vepu": "Pompa Venturiego",
+}
+
+_QUICKMOD_OPTIONS_PL = {
+    "c_conf_aj_maf": {0: "Sygnał przepływomierza MAF", 1: "Sygnał zastępczy MAF"},
+    "c_conf_bts": {0: "Wysoki poziom sygnału oznacza wciśnięty hamulec", 1: "Niski poziom sygnału oznacza wciśnięty hamulec"},
+    "c_conf_can_cal": {0: "Nieaktywna", 1: "Aktywna"},
+    "c_conf_cat": {
+        0: "Automatyczne rozpoznawanie · 1 bank, 1 sonda przed katalizatorem lub CATV",
+        1: "Automatyczne rozpoznawanie · 2 banki, 2 sondy przed katalizatorami lub CATV",
+        2: "1 bank · 1 sonda przed i 1 sonda za katalizatorem",
+        3: "2 banki · 2 sondy przed i 2 sondy za katalizatorami",
+        4: "Automatyczne rozpoznawanie · 2 banki, warianty sond przed/za katalizatorem lub CATV",
+    },
+    "c_conf_cha_cdn_bat": {
+        0: "Nieaktywna",
+        1: "Aktywna dla skrzyni manualnej",
+        2: "Aktywna dla skrzyni automatycznej",
+        3: "Aktywna dla obu typów skrzyni",
+    },
+    "c_conf_cru_main_swi": {0: "Tempomat sterowany przyciskiem na kierownicy", 1: "Tryb Z3 · aktywacja po włączeniu zapłonu"},
+    "c_conf_dmtl": {0: "Nieobecny · funkcja i diagnostyka wyłączone", 1: "Obecny · funkcja i diagnostyka włączone"},
+    "c_conf_ecf": {0: "Nieobecny · funkcja i diagnostyka wyłączone", 1: "Obecny · funkcja i diagnostyka włączone"},
+    "c_conf_ef": {0: "Nieobecna · funkcja i diagnostyka wyłączone", 1: "Obecna · funkcja i diagnostyka włączone"},
+    "c_conf_eobd": {0: "Nieaktywne", 1: "Aktywne"},
+    "c_conf_lam_sav_diag": {0: "Nieaktywna", 1: "Aktywna"},
+    "c_conf_mil": {
+        0: "Kontrolka MIL nieaktywna",
+        1: "Aktywacja przy błędach zdefiniowanych przez BMW",
+        2: "Aktywacja po drugim cyklu jazdy przy błędzie OBD lub podzespołu",
+        3: "Natychmiastowa aktywacja przy błędzie OBD lub podzespołu",
+    },
+    "c_conf_mil_eu2": {
+        0: "Kontrolka MIL nieaktywna",
+        1: "Aktywacja przy błędach zdefiniowanych przez BMW",
+        2: "Aktywacja po drugim cyklu jazdy przy błędzie OBD lub podzespołu",
+        3: "Natychmiastowa aktywacja przy błędzie OBD lub podzespołu",
+    },
+    "c_conf_n_hys_puc": {0: "Konserwatywna reakcja", 1: "Szybsza reakcja"},
+    "c_conf_n_hys_puc_dri": {0: "Konserwatywna reakcja", 1: "Szybsza reakcja"},
+    "c_conf_sap": {
+        0: "Automatyczne rozpoznawanie wariantu",
+        1: "Pompa nieobecna",
+        2: "Pompa obecna · bez przepływomierza powietrza wtórnego",
+        3: "Pompa obecna · z przepływomierzem powietrza wtórnego",
+    },
+    "c_conf_sav_diag": {0: "Nieaktywna", 1: "Aktywna"},
+    "c_conf_tco_ex": {0: "Nieaktywna", 1: "Aktywna"},
+    "c_conf_teg": {0: "Automatyczne rozpoznawanie", 1: "Czujniki nieobecne", 2: "Trzy czujniki obecne"},
+    "c_conf_tipr_end": {0: "Dopuść wtrysk wstępny", 1: "Przerwij wtrysk wstępny"},
+    "c_conf_tq_lim_gear": {0: "Nieaktywny", 1: "Aktywny"},
+    "c_conf_vepu": {0: "Nieobecna · funkcja i diagnostyka wyłączone", 1: "Obecna · funkcja i diagnostyka włączone"},
+}
+
+_QUICKMOD_DESCRIPTIONS_PL = {
+    "c_conf_aj_maf": "Wybiera sygnał MAF lub sygnał zastępczy używany przez tę funkcję adaptacji.",
+    "c_conf_bts": "Ustawia polaryzację sygnału czujnika pedału hamulca: poziom wysoki albo niski oznacza wciśnięcie.",
+    "c_conf_can_cal": "Włącza logikę kalibracji komunikacji CAN, jeśli jest używana w danej konfiguracji.",
+    "c_conf_cat": "Wybierz układ sond i banków zgodny z osprzętem: sondy przed katalizatorem oraz sondy kontrolne za katalizatorem.",
+    "c_conf_cha_cdn_bat": "Kompensacja obciążenia alternatora. Wybierz ustawienie zgodne z rodzajem skrzyni.",
+    "c_conf_cru_main_swi": "Określa działanie głównego włącznika tempomatu w standardowej instalacji lub w wariancie Z3.",
+    "c_conf_dmtl": "Informuje sterownik, czy samochód ma moduł diagnostyki szczelności zbiornika paliwa DMTL.",
+    "c_conf_ecf": "Informuje sterownik, czy samochód ma elektryczny wentylator chłodnicy.",
+    "c_conf_ef": "Informuje sterownik, czy samochód ma sterowaną klapę wydechu.",
+    "c_conf_eobd": "Włącza raportowanie przez OBD dystansu przejechanego przy aktywnej kontrolce MIL.",
+    "c_conf_lam_sav_diag": "Włącza diagnostykę sond lambda powiązaną z zaworem układu powietrza wtórnego.",
+    "c_conf_mil": "Ustawia sposób zapalania kontrolki MIL przy błędach, z nadzorem sond lambda.",
+    "c_conf_mil_eu2": "Ustawia sposób zapalania kontrolki MIL w wariancie bez nadzoru sond lambda.",
+    "c_conf_n_hys_puc": "Dobiera reakcję histerezy obrotów przy odcięciu paliwa dla skrzyni manualnej.",
+    "c_conf_n_hys_puc_dri": "Dobiera reakcję histerezy obrotów przy odcięciu paliwa dla skrzyni automatycznej.",
+    "c_conf_sap": "Wybierz obecność pompy powietrza wtórnego i przepływomierza SAP zgodnie z osprzętem.",
+    "c_conf_sav_diag": "Włącza diagnostykę zaworu powietrza wtórnego, jeśli zawór jest zamontowany.",
+    "c_conf_tco_ex": "Włącza kontrolę mechaniczną termostatu elektrycznego na podstawie temperatury na wyjściu chłodnicy.",
+    "c_conf_teg": "Wybierz automatyczne rozpoznanie, brak albo obecność trzech czujników temperatury spalin.",
+    "c_conf_tipr_end": "Określa, czy wtrysk wstępny podczas synchronizacji rozruchu jest dozwolony.",
+    "c_conf_tq_lim_gear": "Włącza ograniczenie momentu obrotowego na pierwszym biegu, używane w określonych wariantach E53.",
+    "c_conf_vepu": "Informuje sterownik, czy układ pompy Venturiego jest obecny.",
+}
+
+_QUICKMOD_BOOLEAN_KEYS = {
+    "c_conf_can_cal",
+    "c_conf_dmtl",
+    "c_conf_ecf",
+    "c_conf_ef",
+    "c_conf_eobd",
+    "c_conf_lam_sav_diag",
+    "c_conf_sav_diag",
+    "c_conf_tco_ex",
+    "c_conf_tq_lim_gear",
+    "c_conf_vepu",
+}
+
+
+class ToggleSwitch(QCheckBox):
+    """Small phone-style switch with normal keyboard accessibility."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumSize(58, 32)
+        self.setMaximumSize(58, 32)
+
+    def hitButton(self, position) -> bool:
+        return self.rect().contains(position)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x, y, width, height = 3, 5, 52, 22
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#e88b31" if self.isChecked() else "#526777"))
+        painter.drawRoundedRect(x, y, width, height, 11, 11)
+        painter.setBrush(QColor("#f5f7f8"))
+        painter.drawEllipse(x + (width - 19 if self.isChecked() else 3), y + 3, 16, 16)
 
 
 MS4X_PAGES = {
@@ -158,7 +303,12 @@ class MainWindow(QMainWindow):
         self.adx_families_ready: set[str] = set()
         self.read_worker: DirectReadWorker | None = None
         self.diagnostic_worker: DirectIdentifyWorker | None = None
+        self.diagnostic_dtc_worker: DtcReadWorker | None = None
+        self.diagnostic_dtc_identity = None
+        self.diagnostic_dtc_port: str | None = None
+        self.diagnostic_dtc_raw: bytes | None = None
         self.direct_ecu_identity = None
+        self.detected_firmware_version: str | None = None
         self.direct_read_bin_path: Path | None = None
         self.identity_worker: DirectIdentifyWorker | None = None
         self.logger = ParameterLogger()
@@ -212,13 +362,20 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Gotowy. Porty USB/COM wykrywają się automatycznie.")
         self._refresh_flasher_summary()
         self._refresh_simulator()
+        self._update_logger_button_state()
 
     @staticmethod
     def _scroll_page(page: QWidget) -> QScrollArea:
         scroll = QScrollArea()
         scroll.setObjectName("pageScroll")
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # Long explanatory labels should wrap inside the available work area.
+        # Without this, one unbroken label can make the whole page thousands of
+        # pixels wide and push primary actions beyond the visible window.
+        for label in page.findChildren(QLabel):
+            label.setWordWrap(True)
         scroll.setWidget(page)
         return scroll
 
@@ -300,32 +457,35 @@ class MainWindow(QMainWindow):
     def _build_top_controls(self) -> QWidget:
         frame = QFrame()
         frame.setObjectName("toolbar")
-        layout = QHBoxLayout(frame)
+        layout = QVBoxLayout(frame)
         layout.setContentsMargins(16, 10, 16, 10)
-        layout.addWidget(QLabel("Sterownik"))
+        layout.setSpacing(7)
+        selection_row = QHBoxLayout()
+        selection_row.addWidget(QLabel("Sterownik"))
         self.ecu_selector = QComboBox()
         self.ecu_selector.addItem("Wybierz ECU…", EcuType.UNKNOWN)
         self.ecu_selector.addItem("MS42", EcuType.MS42)
         self.ecu_selector.addItem("MS43", EcuType.MS43)
         self.ecu_selector.currentIndexChanged.connect(self._change_ecu)
-        layout.addWidget(self.ecu_selector)
-        layout.addSpacing(15)
+        selection_row.addWidget(self.ecu_selector)
+        selection_row.addStretch(1)
+        self.header_help = QPushButton("Dokumentacja MS4X ↗")
+        self.header_help.setObjectName("secondaryButton")
+        self.header_help.clicked.connect(self.open_ms4x_docs)
+        selection_row.addWidget(self.header_help)
+        layout.addLayout(selection_row)
+
+        status_row = QHBoxLayout()
         self.active_adx_label = QLabel("ADX: nie wczytano")
         self.active_xdf_label = QLabel("XDF: nie wczytano")
         self.active_bin_label = QLabel("BIN: nie wczytano")
         self.active_adx_label.setObjectName("mutedLabel")
         self.active_xdf_label.setObjectName("mutedLabel")
         self.active_bin_label.setObjectName("mutedLabel")
-        layout.addWidget(self.active_adx_label)
-        layout.addWidget(self._separator())
-        layout.addWidget(self.active_xdf_label)
-        layout.addWidget(self._separator())
-        layout.addWidget(self.active_bin_label)
-        layout.addStretch(1)
-        self.header_help = QPushButton("Dokumentacja MS4X ↗")
-        self.header_help.setObjectName("secondaryButton")
-        self.header_help.clicked.connect(self.open_ms4x_docs)
-        layout.addWidget(self.header_help)
+        for label in (self.active_adx_label, self.active_xdf_label, self.active_bin_label):
+            label.setWordWrap(True)
+            status_row.addWidget(label, 1)
+        layout.addLayout(status_row)
         return frame
 
     def _build_dashboard(self) -> QWidget:
@@ -414,9 +574,9 @@ class MainWindow(QMainWindow):
         self.dashboard_scan_button.setObjectName("secondaryButton")
         self.dashboard_scan_button.clicked.connect(self._refresh_ports)
         cable_buttons.addWidget(self.dashboard_scan_button)
-        self.dashboard_identify_button = QPushButton("Identyfikuj ECU po kablu")
+        self.dashboard_identify_button = QPushButton("Identyfikuj i odczytaj ECU")
         self.dashboard_identify_button.setObjectName("primaryButton")
-        self.dashboard_identify_button.clicked.connect(self._identify_ecu)
+        self.dashboard_identify_button.clicked.connect(self._start_direct_read)
         cable_buttons.addWidget(self.dashboard_identify_button)
         cable_layout.addLayout(cable_buttons)
         left.addWidget(cable_card)
@@ -552,19 +712,24 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
 
         connect_group = QGroupBox("Połączenie DS2 / K-line")
-        connect_layout = QGridLayout(connect_group)
+        connect_layout = QVBoxLayout(connect_group)
         connect_layout.setContentsMargins(14, 18, 14, 14)
-        connect_layout.addWidget(QLabel("Definicja loggera"), 0, 0)
+        definition_row = QHBoxLayout()
+        definition_row.addWidget(QLabel("Definicja loggera"))
         self.adx_file_label = QLabel("Nie wybrano ADX")
         self.adx_file_label.setObjectName("mutedLabel")
         self.adx_file_label.setText("Pobieranie i zapisywanie definicji odbywa się w aplikacji.")
-        connect_layout.addWidget(self.adx_file_label, 0, 1, 1, 3)
+        self.adx_file_label.setWordWrap(True)
+        definition_row.addWidget(self.adx_file_label, 1)
+        connect_layout.addLayout(definition_row)
 
-        connect_layout.addWidget(QLabel("Profil silnika"), 1, 0)
+        adx_row = QHBoxLayout()
+        adx_row.addWidget(QLabel("ADX"))
         self.adx_catalog_selector = QComboBox()
-        self.adx_catalog_selector.setMinimumWidth(390)
         self.adx_catalog_selector.currentIndexChanged.connect(self._auto_load_selected_adx)
-        connect_layout.addWidget(self.adx_catalog_selector, 1, 1)
+        # Keep the catalog as an internal selector for exact profile matching;
+        # users should never have to choose an ADX manually.
+        self.adx_catalog_selector.hide()
         self.download_adx_button = QPushButton("Pobierz i wczytaj", connect_group)
         self.download_adx_button.setObjectName("primaryButton")
         self.download_adx_button.clicked.connect(self._download_selected_adx)
@@ -573,57 +738,68 @@ class MainWindow(QMainWindow):
         self.cached_adx_button.clicked.connect(self._load_cached_selected_adx)
         self.download_adx_button.hide()
         self.cached_adx_button.hide()
-        self.adx_auto_status = QLabel("Wybierz wariant silnika; ADX pobierze się i wczyta automatycznie.")
+        self.adx_auto_status = QLabel("Po identyfikacji ECU aplikacja pobierze i sprawdzi zgodne definicje ADX.")
         self.adx_auto_status.setObjectName("mutedLabel")
         self.adx_auto_status.setWordWrap(True)
-        connect_layout.addWidget(self.adx_auto_status, 1, 2, 1, 2)
+        adx_row.addWidget(self.adx_auto_status, 1)
+        connect_layout.addLayout(adx_row)
 
         self.adx_catalog_note = QLabel(
-            "Wybierz rodzinę silnika. MS4X nie potwierdza jej przez sam OSID; rozszerzone ADX wymagają zgodnego patcha w ECU."
+            "Aplikacja dobierze ADX po rodzinie ECU. Jeśli pliki dla wariantów silnika mają identyczne ramki i kanały, "
+            "załaduje wspólną definicję bez pytania o pojemność. Rozszerzony logger wymaga zgodnego patcha już obecnego w ECU."
         )
         self.adx_catalog_note.setWordWrap(True)
         self.adx_catalog_note.setObjectName("mutedLabel")
-        connect_layout.addWidget(self.adx_catalog_note, 2, 0, 1, 4)
+        connect_layout.addWidget(self.adx_catalog_note)
 
-        connect_layout.addWidget(QLabel("Port K-line"), 3, 0)
+        port_row = QHBoxLayout()
+        port_row.addWidget(QLabel("Port K-line"))
         self.port_selector = QComboBox()
-        self.port_selector.setMinimumWidth(220)
-        connect_layout.addWidget(self.port_selector, 3, 1)
+        self.port_selector.hide()
+        self.port_status_label = QLabel("Wykrywanie portu COM automatycznie…")
+        self.port_status_label.setObjectName("mutedLabel")
+        self.port_status_label.setWordWrap(True)
+        port_row.addWidget(self.port_status_label, 1)
+        connect_layout.addLayout(port_row)
+
+        port_controls = QHBoxLayout()
         refresh_ports = QPushButton("Odśwież porty")
         refresh_ports.setObjectName("secondaryButton")
         refresh_ports.clicked.connect(self._refresh_ports)
-        connect_layout.addWidget(refresh_ports, 3, 2)
+        port_controls.addWidget(refresh_ports)
         self.connect_button = QPushButton("Połącz i loguj")
         self.connect_button.setObjectName("primaryButton")
         self.connect_button.clicked.connect(self._toggle_connection)
-        connect_layout.addWidget(self.connect_button, 3, 3)
+        port_controls.addWidget(self.connect_button)
+        port_controls.addStretch(1)
+        connect_layout.addLayout(port_controls)
 
-        self.logger_status = QLabel("Wybierz wariant silnika; definicja loggera pobierze się automatycznie.")
+        self.logger_status = QLabel("Po identyfikacji ECU przygotuję zgodną definicję loggera automatycznie.")
         self.logger_status.setObjectName("mutedLabel")
-        connect_layout.addWidget(self.logger_status, 4, 0, 1, 4)
+        self.logger_status.setWordWrap(True)
+        connect_layout.addWidget(self.logger_status)
         self.adx_command_summary = QLabel("Komendy loggera zostaną pokazane po wczytaniu ADX.")
         self.adx_command_summary.setWordWrap(True)
         self.adx_command_summary.setObjectName("codeNote")
-        connect_layout.addWidget(self.adx_command_summary, 5, 0, 1, 4)
+        connect_layout.addWidget(self.adx_command_summary)
         self._refresh_adx_catalog()
         layout.addWidget(connect_group)
 
-        controls = QHBoxLayout()
+        controls = QGridLayout()
         self.record_button = QPushButton("Rozpocznij zapis CSV")
         self.record_button.clicked.connect(self._toggle_recording)
-        controls.addWidget(self.record_button)
+        controls.addWidget(self.record_button, 0, 0)
         export_button = QPushButton("Zapisz CSV…")
         export_button.setObjectName("secondaryButton")
         export_button.clicked.connect(self._export_csv)
-        controls.addWidget(export_button)
+        controls.addWidget(export_button, 1, 0)
         clear_button = QPushButton("Wyczyść sesję")
         clear_button.setObjectName("secondaryButton")
         clear_button.clicked.connect(self._clear_logger)
-        controls.addWidget(clear_button)
-        controls.addStretch(1)
+        controls.addWidget(clear_button, 1, 1)
         self.sample_status = QLabel("0 próbek")
         self.sample_status.setObjectName("mutedLabel")
-        controls.addWidget(self.sample_status)
+        controls.addWidget(self.sample_status, 0, 1, alignment=Qt.AlignmentFlag.AlignRight)
         layout.addLayout(controls)
 
         split = QGridLayout()
@@ -694,19 +870,34 @@ class MainWindow(QMainWindow):
         dtc_group = QGroupBox("Kody usterek")
         dtc_layout = QVBoxLayout(dtc_group)
         dtc_layout.addWidget(QLabel(
-            "Odczyt i kasowanie DTC są niedostępne w tej wersji AUTO_LOGIC. "
-            "MS4X potwierdza, że jego własny Flasher ma te funkcje, ale nie publikuje "
-            "sekwencji DS2 ani formatu odpowiedzi potrzebnych do niezależnej implementacji."
+            "Odczyt surowej odpowiedzi DTC działa dla MS43 przez potwierdzoną ramkę DS2 04 01. "
+            "Opisów i statusów nie zgadujemy: bajty są pokazane bez dekodowania. Kasowanie DTC "
+            "pozostaje zablokowane, bo nie ma potwierdzonej komendy kasowania dla tego profilu."
         ))
         dtc_buttons = QHBoxLayout()
-        for label in ("Odczytaj DTC", "Kasuj DTC"):
-            button = QPushButton(label)
-            button.setEnabled(False)
-            dtc_buttons.addWidget(button)
+        self.diagnostic_dtc_read_button = QPushButton("Odczytaj DTC · MS43")
+        self.diagnostic_dtc_read_button.setObjectName("primaryButton")
+        self.diagnostic_dtc_read_button.setEnabled(False)
+        self.diagnostic_dtc_read_button.clicked.connect(self._start_diagnostic_dtc_read)
+        dtc_buttons.addWidget(self.diagnostic_dtc_read_button)
+        self.diagnostic_dtc_clear_button = QPushButton("Kasuj DTC")
+        self.diagnostic_dtc_clear_button.setEnabled(False)
+        self.diagnostic_dtc_clear_button.setToolTip("Komenda kasowania nie jest potwierdzona dla tego ECU.")
+        dtc_buttons.addWidget(self.diagnostic_dtc_clear_button)
+        self.diagnostic_report_button = QPushButton("Zapisz raport…")
+        self.diagnostic_report_button.setObjectName("secondaryButton")
+        self.diagnostic_report_button.setEnabled(False)
+        self.diagnostic_report_button.clicked.connect(self._save_diagnostic_report)
+        dtc_buttons.addWidget(self.diagnostic_report_button)
         dtc_buttons.addStretch(1)
         dtc_layout.addLayout(dtc_buttons)
+        self.diagnostic_dtc_raw_label = QLabel("Po odczycie pojawi się surowa odpowiedź ECU DS2.")
+        self.diagnostic_dtc_raw_label.setObjectName("codeNote")
+        self.diagnostic_dtc_raw_label.setWordWrap(True)
+        self.diagnostic_dtc_raw_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        dtc_layout.addWidget(self.diagnostic_dtc_raw_label)
         layout.addWidget(dtc_group)
-        self.diagnostic_status_label = QLabel("Wybierz port COM w module Datalogger, następnie zidentyfikuj ECU.")
+        self.diagnostic_status_label = QLabel("Podłącz interfejs i kliknij identyfikację; port COM zostanie wykryty automatycznie.")
         self.diagnostic_status_label.setWordWrap(True)
         self.diagnostic_status_label.setObjectName("mutedLabel")
         layout.addWidget(self.diagnostic_status_label)
@@ -744,7 +935,8 @@ class MainWindow(QMainWindow):
         caution_layout.setContentsMargins(14, 10, 14, 10)
         caution_label = QLabel(
             "Wbudowany XDF jest dobierany wyłącznie do potwierdzonej wersji MS42/MS43. "
-            "Zmiany trafiają do nowej lokalnej kopii BIN; oryginalny plik pozostaje bez zmian."
+            "Zmiany trafiają do nowej lokalnej kopii BIN; oryginalny plik pozostaje bez zmian. "
+            "Konfiguracja sond, katalizatorów, MIL i osprzętu musi odpowiadać rzeczywistemu samochodowi."
         )
         caution_label.setWordWrap(True)
         caution_layout.addWidget(caution_label)
@@ -765,15 +957,14 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.quickmods_summary)
         layout.addLayout(buttons)
 
-        self.quickmods_table = QTableWidget(0, 4)
-        self.quickmods_table.setHorizontalHeaderLabels(["Przełącznik z XDF", "Aktualna wartość", "Nowa wartość", "Opis źródłowy"])
-        self.quickmods_table.verticalHeader().setVisible(False)
-        self.quickmods_table.setAlternatingRowColors(True)
-        self.quickmods_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.quickmods_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.quickmods_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.quickmods_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self.quickmods_table, 1)
+        self.quickmods_cards = QWidget()
+        self.quickmods_cards_layout = QGridLayout(self.quickmods_cards)
+        self.quickmods_cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.quickmods_cards_layout.setHorizontalSpacing(12)
+        self.quickmods_cards_layout.setVerticalSpacing(12)
+        self.quickmods_cards_layout.setColumnStretch(0, 1)
+        self.quickmods_cards_layout.setColumnStretch(1, 1)
+        layout.addWidget(self.quickmods_cards, 1)
         return page
 
     def _build_adaptations(self) -> QWidget:
@@ -852,20 +1043,23 @@ class MainWindow(QMainWindow):
         read_group = QGroupBox("Identyfikacja i pełny odczyt MS42 / MS43")
         read_layout = QVBoxLayout(read_group)
         read_layout.setContentsMargins(14, 18, 14, 14)
-        read_controls = QHBoxLayout()
-        read_controls.addWidget(QLabel("Port K-line:"))
-        self.direct_port_label = QLabel("Wybierz wykryty port w zakładce Logger")
+        read_controls = QVBoxLayout()
+        port_row = QHBoxLayout()
+        port_row.addWidget(QLabel("Port K-line:"))
+        self.direct_port_label = QLabel("Port zostanie wykryty automatycznie")
         self.direct_port_label.setObjectName("mutedLabel")
-        read_controls.addWidget(self.direct_port_label, 1)
+        self.direct_port_label.setWordWrap(True)
+        port_row.addWidget(self.direct_port_label, 1)
         self.port_selector.currentIndexChanged.connect(
             lambda _index: self.direct_port_label.setText(
                 self.port_selector.currentData() or "Nie wykryto portu COM"
             )
         )
+        read_controls.addLayout(port_row)
         self.direct_read_button = QPushButton("Identyfikuj i odczytaj ECU")
         self.direct_read_button.setObjectName("primaryButton")
         self.direct_read_button.clicked.connect(self._start_direct_read)
-        read_controls.addWidget(self.direct_read_button)
+        read_controls.addWidget(self.direct_read_button, alignment=Qt.AlignmentFlag.AlignLeft)
         read_layout.addLayout(read_controls)
         self.direct_identity_label = QLabel("ECU: nie zidentyfikowano")
         self.direct_identity_label.setWordWrap(True)
@@ -873,6 +1067,7 @@ class MainWindow(QMainWindow):
         read_layout.addWidget(self.direct_identity_label)
         self.direct_read_status = QLabel("Odczyt jest tylko do odczytu. Pełny obraz ma 512 KiB.")
         self.direct_read_status.setObjectName("mutedLabel")
+        self.direct_read_status.setWordWrap(True)
         read_layout.addWidget(self.direct_read_status)
         self.direct_read_progress = QProgressBar()
         self.direct_read_progress.setRange(0, 100)
@@ -896,6 +1091,17 @@ class MainWindow(QMainWindow):
         form.addRow("Zgodność rozmiaru:", self.flash_match_value)
         layout.addWidget(check_group)
 
+        checksum_group = QGroupBox("Checksum · korekta wyłącznie lokalnego BIN")
+        checksum_layout = QVBoxLayout(checksum_group)
+        self.flash_checksum_value = QLabel("Wczytaj pełny BIN 512 KiB, aby sprawdzić obsługiwany profil.")
+        self.flash_checksum_value.setWordWrap(True)
+        checksum_layout.addWidget(self.flash_checksum_value)
+        correct_checksum_button = QPushButton("Sprawdź i zapisz poprawioną kopię…")
+        correct_checksum_button.setObjectName("secondaryButton")
+        correct_checksum_button.clicked.connect(self._correct_checksum_copy)
+        checksum_layout.addWidget(correct_checksum_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(checksum_group)
+
         actions = QHBoxLayout()
         load_bin = QPushButton("Wczytaj BIN do kontroli…")
         load_bin.setObjectName("secondaryButton")
@@ -908,10 +1114,13 @@ class MainWindow(QMainWindow):
         warning.setObjectName("infoBanner")
         warning_layout = QVBoxLayout(warning)
         warning_layout.setContentsMargins(15, 11, 15, 11)
-        warning_layout.addWidget(QLabel(
-            "Zapis do ECU jest niedostępny. AUTO_LOGIC nie wysyła zmodyfikowanego BIN do sterownika; "
-            "lokalny plik nie jest automatycznie korygowany checksumem."
-        ))
+        warning_text = QLabel(
+            "Zapis do ECU pozostaje zablokowany do czasu weryfikacji kompletnej procedury flash dla danego ECU. "
+            "Korekta checksum działa wyłącznie offline, na nowej kopii pełnego BIN; źródłowy odczyt pozostaje bez zmian. "
+            "Nieznany firmware i częściowy odczyt nie są korygowane."
+        )
+        warning_text.setWordWrap(True)
+        warning_layout.addWidget(warning_text)
         layout.addWidget(warning)
         layout.addStretch(1)
         return page
@@ -1013,6 +1222,15 @@ class MainWindow(QMainWindow):
             self.port_selector.addItem("Nie wykryto portu COM", None)
         if hasattr(self, "direct_port_label"):
             self.direct_port_label.setText(self.port_selector.currentData() or "Nie wykryto portu COM")
+        if hasattr(self, "port_status_label"):
+            if self.port_selector.currentData():
+                description = self.port_selector.currentText().partition(" — ")[2]
+                self.port_status_label.setText(
+                    f"Wykryto automatycznie: {self.port_selector.currentData()}"
+                    + (f" · {description}" if description else "")
+                )
+            else:
+                self.port_status_label.setText("Nie wykryto portu COM. Podłącz interfejs USB.")
         if hasattr(self, "dashboard_cable_status"):
             if ports:
                 name = self.port_selector.currentData()
@@ -1058,6 +1276,8 @@ class MainWindow(QMainWindow):
             self.port_selector.setCurrentIndex(index)
         if hasattr(self, "direct_port_label"):
             self.direct_port_label.setText(port_name)
+        if hasattr(self, "port_status_label"):
+            self.port_status_label.setText(f"ECU odpowiedziało przez {port_name}.")
         self.statusBar().showMessage(f"Kabel diagnostyczny i ECU odpowiedziały przez {port_name}.")
 
     def _sync_dashboard_port(self, _index: int = -1) -> None:
@@ -1134,47 +1354,145 @@ class MainWindow(QMainWindow):
 
     def _on_identity_finished(self) -> None:
         self.dashboard_identify_button.setEnabled(True)
-        self.dashboard_identify_button.setText("Identyfikuj ECU po kablu")
+        self.dashboard_identify_button.setText("Identyfikuj i odczytaj ECU")
 
-    def _ensure_family_adx(self, family: str) -> None:
+    def _ensure_family_adx(self, family: str, software_number: str | None) -> None:
+        expected_version = supported_extended_adx_version(family, software_number)
+        if expected_version is None:
+            message = (
+                f"MS4X nie potwierdza wbudowanego rozszerzonego ADX dla {family} · "
+                f"SW {software_number or 'nieznany'}. Logowanie pozostaje zablokowane, "
+                "żeby nie wysyłać komend z definicji dla innego firmware."
+            )
+            self.adx_definition = None
+            self.adx_file_label.setText("Brak zgodnego ADX dla wykrytej wersji SW")
+            self.adx_catalog_selector.blockSignals(True)
+            self.adx_catalog_selector.clear()
+            self.adx_catalog_selector.addItem("Brak zweryfikowanego ADX dla tego software", None)
+            self.adx_catalog_selector.setEnabled(False)
+            self.adx_catalog_selector.blockSignals(False)
+            self.logger_status.setText(message)
+            self.adx_auto_status.setText(message)
+            return
         if family in self.adx_families_ready:
             return
         if self.adx_family_worker and self.adx_family_worker.isRunning():
             return
         if not hasattr(self, "logger_status"):
             return
-        self.logger_status.setText(f"Przygotowuję oficjalne ADX MS4X dla {family}…")
+        self.logger_status.setText(f"Przygotowuję oficjalne ADX {expected_version} MS4X dla {family}…")
         self.adx_family_worker = AdxFamilyDownloadWorker(family, self)
         self.adx_family_worker.completed.connect(self._on_family_adx_ready)
         self.adx_family_worker.failed.connect(self._on_family_adx_failed)
         self.adx_family_worker.start()
 
     def _on_family_adx_ready(self, result: AdxFamilyResult) -> None:
-        if result.available:
+        if result.common_protocol:
             self.adx_families_ready.add(result.ecu_family)
         ready = len(result.available)
         total = ready + len(result.failures)
-        if result.failures:
+        if result.common_protocol and result.available:
+            entry = result.available[0].entry
+            profile_index = self.adx_catalog_selector.findData(entry.key)
+            if profile_index >= 0:
+                self.adx_catalog_selector.setItemText(
+                    profile_index,
+                    f"{result.ecu_family} · logger rozszerzony {entry.version} · wspólny dla wariantów silnika",
+                )
+                self.adx_catalog_selector.setCurrentIndex(profile_index)
+                self.adx_catalog_selector.setEnabled(False)
             message = (
-                f"ADX {result.ecu_family}: przygotowano {ready}/{total} profili. "
-                "Wybór profilu silnika uruchomi automatyczne ponowienie brakującego pliku."
+                f"ADX {result.ecu_family}: automatycznie wczytano wspólny profil rozszerzony {entry.version}. "
+                "Sprawdzone pliki dla wariantów silnika mają te same ramki, kanały i przeliczniki. "
+                f"{entry.patch_requirement}"
+            )
+        elif result.failures:
+            self.adx_catalog_selector.setEnabled(False)
+            message = (
+                f"ADX {result.ecu_family}: pobrano {ready}/{total} oficjalnych profili. "
+                "Aplikacja nie uruchomi loggera bez pełnego, zgodnego zestawu definicji. "
+                "Ponów identyfikację po przywróceniu dostępu do MS4X."
             )
         else:
+            self.adx_catalog_selector.setEnabled(False)
             message = (
-                f"ADX {result.ecu_family}: {ready} oficjalnych profili jest już w pamięci aplikacji. "
-                "Wybierz wariant silnika raz, aby wczytać właściwy profil."
+                f"ADX {result.ecu_family}: profile różnią się kanałami lub ramkami. "
+                "Brakuje potwierdzonego automatycznego mapowania wariantu ECU na profil; logger pozostaje zablokowany."
             )
+        patch_state = self._verified_logger_patch_state()
+        if patch_state == "disabled":
+            message += " W ostatnim pełnym BIN patch rozszerzonego loggera jest wyłączony; połączenie zostanie zablokowane."
+        elif patch_state in {"partial", "conflict"}:
+            message += " Bajty patcha loggera nie są zgodne z definicją; połączenie zostanie zablokowane."
+        elif patch_state is None:
+            message += " Pełny BIN jest potrzebny do sprawdzenia, czy wymagany patch jest już aktywny w ECU."
         self.logger_status.setText(message)
         self.adx_auto_status.setText(message)
         self._auto_load_selected_adx()
+        self._update_logger_button_state()
+
+    def _verified_logger_patch_state(self) -> str | None:
+        """Inspect the untouched full-read file for the exact logger patch bytes."""
+        identity = self.direct_ecu_identity
+        binary_path = self.direct_read_bin_path
+        if identity is None or binary_path is None or not binary_path.is_file():
+            return None
+        version = self.detected_firmware_version
+        if version is None:
+            version = detect_identity_firmware(identity.ecu, identity.software_number)
+        if version is None and identity.ecu == "MS42":
+            software = (identity.software_number or "").upper()
+            if "0110C7" in software:
+                version = "0110C7"
+        patch_path = bundled_patchlist_path(identity.ecu, version)
+        if patch_path is None:
+            return None
+        try:
+            definition = load_xdf(patch_path)
+            patch = next(
+                item for item in definition.patches
+                if item.title == "[PATCH] DS2 Logging Feature Enhancement"
+            )
+            image = binary_path.read_bytes()
+        except (OSError, StopIteration, ValueError):
+            return None
+        if len(image) != 0x80000:
+            return None
+        states = []
+        for entry in patch.entries:
+            if entry.base_data is None:
+                return "conflict"
+            end = entry.address + len(entry.patch_data)
+            if entry.address < 0 or end > len(image):
+                return "conflict"
+            current = image[entry.address:end]
+            if current == entry.patch_data:
+                states.append("enabled")
+            elif current == entry.base_data:
+                states.append("disabled")
+            else:
+                states.append("conflict")
+        if states and all(state == "enabled" for state in states):
+            return "enabled"
+        if states and all(state == "disabled" for state in states):
+            return "disabled"
+        if states and all(state in {"enabled", "disabled"} for state in states):
+            return "partial"
+        return "conflict"
 
     def _on_family_adx_failed(self, message: str) -> None:
         self.logger_status.setText(f"Nie udało się przygotować ADX z MS4X: {message}")
+        self.adx_auto_status.setText(
+            "Nie udało się pobrać zgodnych definicji ADX. Ponów identyfikację po przywróceniu dostępu do MS4X."
+        )
+        self._update_logger_button_state()
 
     def _start_direct_read(self) -> None:
         if self.read_worker and self.read_worker.isRunning():
             self.direct_read_status.setText("Przerywam po zakończeniu bieżącej ramki…")
             self.read_worker.request_cancel()
+            self.dashboard_identify_button.setText("Przerywam odczyt…")
+            self.dashboard_identify_button.setEnabled(False)
             self.direct_read_button.setEnabled(False)
             return
         if self.live_worker and self.live_worker.isRunning():
@@ -1200,6 +1518,7 @@ class MainWindow(QMainWindow):
         self.direct_read_progress.setRange(0, 0)
         self.direct_read_button.setText("Przerwij odczyt")
         self.direct_read_button.setEnabled(True)
+        self.dashboard_identify_button.setText("Przerwij odczyt")
         self.read_worker = DirectReadWorker(port_names, self)
         self.read_worker.progress.connect(self._on_direct_read_progress)
         self.read_worker.port_selected.connect(self._set_detected_port)
@@ -1217,6 +1536,12 @@ class MainWindow(QMainWindow):
 
     def _on_direct_identity(self, identity) -> None:
         self.direct_ecu_identity = identity
+        self.detected_firmware_version = detect_identity_firmware(identity.ecu, identity.software_number)
+        self.direct_read_bin_path = None
+        self.adx_definition = None
+        if hasattr(self, "diagnostic_dtc_read_button"):
+            self.diagnostic_dtc_read_button.setEnabled(identity.ecu == "MS43")
+            self.diagnostic_dtc_read_button.setText("Odczytaj DTC · MS43" if identity.ecu == "MS43" else "Odczyt DTC niedostępny dla tego ECU")
         self.ecu_type = EcuType(identity.ecu)
         index = self.ecu_selector.findData(self.ecu_type)
         if index >= 0:
@@ -1239,9 +1564,45 @@ class MainWindow(QMainWindow):
         self.connection_badge.setProperty("connected", True)
         self.connection_badge.style().unpolish(self.connection_badge)
         self.connection_badge.style().polish(self.connection_badge)
+        self._auto_load_identity_xdf(identity)
         self._refresh_adx_catalog()
-        self._ensure_family_adx(identity.ecu)
+        if self.detected_firmware_version or supported_extended_adx_version(identity.ecu, identity.software_number):
+            self._ensure_family_adx(
+                identity.ecu,
+                self.detected_firmware_version or identity.software_number,
+            )
+        else:
+            message = (
+                f"Zidentyfikowano {identity.ecu}, ale odpowiedź DS2 nie zawiera jednoznacznego firmware. "
+                "Pełny odczyt BIN potwierdzi wersję i automatycznie dobierze XDF oraz ADX."
+            )
+            self.logger_status.setText(message)
+            self.adx_auto_status.setText(message)
         self.statusBar().showMessage(f"Zidentyfikowano {identity.ecu} · HW {identity.hardware_number} · SW {identity.software_number}.")
+        self._update_logger_button_state()
+
+    def _auto_load_identity_xdf(self, identity) -> None:
+        """Load an exact bundled XDF early when no BIN is attached to the workspace."""
+        if self.quickmods.bin_path is not None:
+            return
+        version = detect_identity_firmware(identity.ecu, identity.software_number)
+        path = bundled_xdf_path(identity.ecu, version)
+        if path is None:
+            self.quick_xdf_label.setText(
+                f"SW ECU: {identity.software_number or '—'} · XDF dobiorę z pełnego BIN po odczycie"
+            )
+            self.active_xdf_label.setText("XDF: oczekuje na marker wersji w BIN")
+            return
+        try:
+            definition = self.quickmods.load_definition(path)
+        except (OSError, ValueError) as error:
+            self.quick_xdf_label.setText(f"Nie udało się wczytać XDF dla {version}: {error}")
+            return
+        self.active_xdf_label.setText(f"XDF: {definition.path.name}")
+        self.quick_xdf_label.setText(
+            f"Wstępne dopasowanie po SW ECU · {version}; potwierdzenie nastąpi po pełnym odczycie BIN"
+        )
+        self._refresh_quickmods()
 
     def _start_diagnostic_identify(self) -> None:
         if self.diagnostic_worker and self.diagnostic_worker.isRunning():
@@ -1273,8 +1634,88 @@ class MainWindow(QMainWindow):
             f"wariant {identity.ecu_variant or '—'}"
         )
         self.diagnostic_status_label.setText(
-            "ECU odpowiedziało. Odczyt identyfikacji działa; DTC pozostają niedostępne w tej wersji."
+            "ECU odpowiedziało. Dla MS43 można odczytać surową odpowiedź DTC; kasowanie, adaptacje i zapis są zablokowane."
+            if identity.ecu == "MS43"
+            else "ECU odpowiedziało. Ta wersja odczytu DTC jest potwierdzona tylko dla MS43; MS42 pozostaje w trybie identyfikacji."
         )
+
+    def _start_diagnostic_dtc_read(self) -> None:
+        if self.diagnostic_dtc_worker and self.diagnostic_dtc_worker.isRunning():
+            return
+        if self.diagnostic_worker and self.diagnostic_worker.isRunning():
+            self.diagnostic_status_label.setText("Poczekaj na zakończenie identyfikacji ECU.")
+            return
+        identity = self.direct_ecu_identity
+        if identity is None or identity.ecu != "MS43":
+            self.diagnostic_status_label.setText("Odczyt DTC jest dostępny wyłącznie po identyfikacji MS43.")
+            return
+        port_names = self._port_candidates()
+        if not port_names:
+            self._refresh_ports()
+            self.diagnostic_status_label.setText("Nie wykryto portu COM. Podłącz interfejs i ponów odczyt DTC.")
+            return
+        self.diagnostic_dtc_read_button.setEnabled(False)
+        self.diagnostic_dtc_read_button.setText("Odczytuję DTC…")
+        self.diagnostic_status_label.setText("Ponownie identyfikuję ECU i wysyłam wyłącznie DS2 04 01 (odczyt DTC).")
+        self.diagnostic_dtc_worker = DtcReadWorker(port_names, self)
+        self.diagnostic_dtc_worker.port_selected.connect(self._set_detected_port)
+        self.diagnostic_dtc_worker.completed.connect(self._on_diagnostic_dtc_read)
+        self.diagnostic_dtc_worker.failed.connect(self._on_diagnostic_dtc_failed)
+        self.diagnostic_dtc_worker.finished.connect(self._on_diagnostic_dtc_finished)
+        self.diagnostic_dtc_worker.start()
+
+    def _on_diagnostic_dtc_read(self, identity, port_name: str, raw_response: bytes) -> None:
+        self.diagnostic_dtc_identity = identity
+        self.diagnostic_dtc_port = port_name
+        self.diagnostic_dtc_raw = bytes(raw_response)
+        raw_hex = raw_response.hex(" ").upper() or "(brak wpisów w odpowiedzi ECU)"
+        self.diagnostic_dtc_raw_label.setText(
+            f"DS2 04 01 · odpowiedź A0 · {len(raw_response)} bajtów\n{raw_hex}\n\n"
+            "Dane pozostają surowe. AUTO_LOGIC nie przypisuje kodów, opisów ani statusów bez potwierdzonego dekodera MS43."
+        )
+        self.diagnostic_report_button.setEnabled(True)
+        self.diagnostic_status_label.setText(
+            f"MS43 odpowiedziało na {port_name}. Odczyt zakończony bez zmiany danych ECU; raport możesz zapisać lokalnie."
+        )
+
+    def _on_diagnostic_dtc_failed(self, message: str) -> None:
+        self.diagnostic_status_label.setText(message)
+
+    def _on_diagnostic_dtc_finished(self) -> None:
+        identity = self.direct_ecu_identity
+        self.diagnostic_dtc_read_button.setEnabled(identity is not None and identity.ecu == "MS43")
+        self.diagnostic_dtc_read_button.setText("Odczytaj DTC · MS43")
+
+    def _save_diagnostic_report(self) -> None:
+        identity = self.diagnostic_dtc_identity
+        raw_response = self.diagnostic_dtc_raw
+        if identity is None or raw_response is None:
+            return
+        default = Path.home() / "Documents" / "AUTO_LOGIC_MS4X_DTC_report.txt"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Zapis raportu diagnostycznego",
+            str(default),
+            "Raport tekstowy (*.txt)",
+        )
+        if not path:
+            return
+        report = (
+            f"AUTO_LOGIC MS4X · raport diagnostyczny\n"
+            f"Czas: {datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+            f"ECU: {identity.ecu}\nHW: {identity.hardware_number}\nSW: {identity.software_number}\n"
+            f"BMW: {identity.bmw_number}\nDS2 dispatch: {identity.dispatch_id}\n"
+            f"Port COM: {self.diagnostic_dtc_port or 'nieznany'}\n"
+            f"Żądanie: 12 05 04 01 12 (odczyt DTC)\n"
+            f"Odpowiedź: A0 {raw_response.hex(' ').upper()}\n"
+            "Dekodowanie: brak zweryfikowanego dekodera DTC dla tego profilu; zapisano wyłącznie surową odpowiedź.\n"
+        )
+        try:
+            Path(path).write_text(report, encoding="utf-8")
+        except OSError as error:
+            QMessageBox.warning(self, "Raport diagnostyczny", f"Nie udało się zapisać raportu: {error}")
+            return
+        self.diagnostic_status_label.setText(f"Raport diagnostyczny zapisano: {path}")
 
     def _on_diagnostic_identity_failed(self, message: str) -> None:
         self.diagnostic_status_label.setText(message)
@@ -1295,6 +1736,21 @@ class MainWindow(QMainWindow):
         firmware_version, xdf_loaded, xdf_issue = self._auto_match_xdf(
             image, identity.ecu, identity.software_number
         )
+        self.detected_firmware_version = firmware_version
+        self._refresh_adx_catalog()
+        self._ensure_family_adx(identity.ecu, firmware_version or identity.software_number)
+        patch_state = self._verified_logger_patch_state()
+        if patch_state == "disabled":
+            self.logger_status.setText(
+                f"ADX dobrany automatycznie dla {firmware_version or identity.ecu}. "
+                "Pełny BIN pokazuje, że wymagany patch rozszerzonego loggera jest wyłączony; "
+                "odczyt parametrów z tego ADX pozostaje zablokowany."
+            )
+        elif patch_state in {"partial", "conflict"}:
+            self.logger_status.setText(
+                "Pełny BIN zawiera bajty patcha loggera niezgodne z oficjalną definicją; "
+                "logger pozostaje zablokowany."
+            )
         self.direct_identity_label.setText(
             f"ECU: {identity.ecu} · HW {identity.hardware_number} · SW {identity.software_number} · "
             f"firmware {firmware_version or 'niepotwierdzony'} · klucz DS2 {identity.dispatch_id}"
@@ -1306,7 +1762,8 @@ class MainWindow(QMainWindow):
         if xdf_loaded:
             self.direct_read_status.setText(
                 f"Pełny odczyt {identity.ecu} · firmware {firmware_version}; dokładny XDF załadowany. "
-                f"Raport: {report_path}"
+                + (f"{xdf_issue}. " if xdf_issue else "")
+                + f"Raport: {report_path}"
             )
         elif xdf_issue:
             self.direct_read_status.setText(f"BIN zapisano; pasujący XDF nie został wczytany: {xdf_issue}")
@@ -1317,6 +1774,7 @@ class MainWindow(QMainWindow):
             )
         self.tabs.setCurrentIndex(3)
         self.statusBar().showMessage(f"Odczyt {identity.ecu} zakończony; BIN wczytany do Quick Mods.")
+        self._update_logger_button_state()
 
     def _auto_match_xdf(
         self, image: bytes, ecu: str, software_number: str | None = None
@@ -1338,11 +1796,19 @@ class MainWindow(QMainWindow):
             self.active_xdf_label.setText("XDF: błąd dopasowania")
             self.quick_xdf_label.setText(f"Wbudowany XDF {matching_xdf.name} nie został wczytany: {error}")
             return firmware_version, False, str(error)
+        patchlist = bundled_patchlist_path(ecu, firmware_version)
+        patchlist_issue = None
+        if patchlist is not None:
+            try:
+                self.quickmods.load_patch_definition(patchlist)
+            except (OSError, ValueError) as error:
+                patchlist_issue = f"Nie udało się wczytać patchlisty: {error}"
         self.active_xdf_label.setText(f"XDF: {matching_xdf.name}")
-        self.quick_xdf_label.setText(
-            f"Wczytano automatycznie · {len(definition.quick_mods)} dostępnych przełączników"
-        )
-        return firmware_version, True, None
+        summary = f"Wczytano automatycznie · {len(definition.quick_mods)} dostępnych przełączników"
+        if patchlist_issue:
+            summary += f" · {patchlist_issue}"
+        self.quick_xdf_label.setText(summary)
+        return firmware_version, True, patchlist_issue
 
     def _on_direct_read_failed(self, message: str) -> None:
         self.direct_read_status.setText(message)
@@ -1353,6 +1819,8 @@ class MainWindow(QMainWindow):
     def _on_direct_read_finished(self) -> None:
         self.direct_read_button.setEnabled(True)
         self.direct_read_button.setText("Identyfikuj i odczytaj ECU")
+        self.dashboard_identify_button.setEnabled(True)
+        self.dashboard_identify_button.setText("Identyfikuj i odczytaj ECU")
 
     def _change_ecu(self, index: int) -> None:
         previous_family = self.ecu_type
@@ -1365,9 +1833,12 @@ class MainWindow(QMainWindow):
             self.direct_ecu_identity = None
         if self.ecu_type != previous_family:
             self.direct_read_bin_path = None
+            self.adx_definition = None
             self.quickmods.clear_definition()
             if hasattr(self, "quick_xdf_label"):
                 self.quick_xdf_label.setText("Zidentyfikuj ECU lub wczytaj BIN, aby dobrać XDF.")
+            if hasattr(self, "adx_file_label"):
+                self.adx_file_label.setText("Zidentyfikuj ECU, aby dobrać zgodny ADX.")
         if hasattr(self, "ms42_choice"):
             self.ms42_choice.setChecked(self.ecu_type == EcuType.MS42)
             self.ms43_choice.setChecked(self.ecu_type == EcuType.MS43)
@@ -1376,6 +1847,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Wybierz MS42 albo MS43 przed połączeniem.")
         else:
             self.statusBar().showMessage(f"Wybrany profil: {self.ecu_type.value}. Zweryfikuj zgodność ADX/XDF.")
+        self._update_logger_button_state()
 
     def _refresh_adx_catalog(self) -> None:
         if not hasattr(self, "adx_catalog_selector"):
@@ -1388,11 +1860,33 @@ class MainWindow(QMainWindow):
         self.adx_catalog_selector.addItem("Wybierz silnik i definicję…", None)
         for entry in entries:
             self.adx_catalog_selector.addItem(entry.label, entry.key)
+        self.adx_catalog_selector.setEnabled(self.ecu_type != EcuType.UNKNOWN)
         if selected_key:
             index = self.adx_catalog_selector.findData(selected_key)
             if index >= 0:
                 self.adx_catalog_selector.setCurrentIndex(index)
         self.adx_catalog_selector.blockSignals(False)
+        logger_version = None
+        if family:
+            software = self.detected_firmware_version
+            if software is None and self.direct_ecu_identity is not None:
+                software = self.direct_ecu_identity.software_number
+            logger_version = supported_extended_adx_version(family, software)
+
+        if family and logger_version and family in self.adx_families_ready and entries:
+            entry = entries[0]
+            index = self.adx_catalog_selector.findData(entry.key)
+            if index >= 0:
+                self.adx_catalog_selector.setItemText(
+                    index,
+                    f"{family} · logger rozszerzony {entry.version} · wspólny dla wariantów silnika",
+                )
+                self.adx_catalog_selector.setCurrentIndex(index)
+                self.adx_catalog_selector.setEnabled(False)
+                self._auto_load_selected_adx()
+        else:
+            self.adx_catalog_selector.setCurrentIndex(0)
+            self.adx_catalog_selector.setEnabled(False)
         self._update_adx_cache_button()
 
     def _update_adx_cache_button(self) -> None:
@@ -1485,7 +1979,7 @@ class MainWindow(QMainWindow):
             or result.entry.key != self.adx_catalog_selector.currentData()
         ):
             self.logger_status.setText(
-                f"ADX jest w pamięci aplikacji. Wczytanie nastąpi po wybraniu zgodnego profilu."
+                "ADX jest zapisany lokalnie. Aplikacja wczyta go po potwierdzeniu zgodności firmware ECU."
             )
             return
         if self._activate_adx(result.path):
@@ -1549,39 +2043,117 @@ class MainWindow(QMainWindow):
             self._set_table_item(self.parameter_table, index, 3, "—")
             self._set_table_item(self.parameter_table, index, 4, "—")
         self.statusBar().showMessage(f"ADX gotowy: {len(definition.values)} kanałów; sprawdź wersję ECU i wymagany patch.")
+        self._update_logger_button_state()
         return True
+
+    def _update_logger_button_state(self) -> None:
+        button = getattr(self, "connect_button", None)
+        if button is None:
+            return
+        if self.live_worker and self.live_worker.isRunning():
+            button.setEnabled(True)
+            button.setText("Rozłącz")
+            button.setToolTip("Zakończ bieżącą sesję loggera.")
+            return
+
+        reason = "Najpierw zidentyfikuj ECU i wykonaj pełny odczyt BIN."
+        ready = False
+        if self.direct_ecu_identity is not None and self.adx_definition is None:
+            reason = self.adx_auto_status.text() or "Brak zgodnej, automatycznie dobranej definicji ADX."
+        elif self.adx_definition is not None:
+            patch_state = self._verified_logger_patch_state()
+            if patch_state == "enabled":
+                ready = True
+                reason = "Zgodny ADX i aktywny patch loggera potwierdzone w pełnym odczycie BIN."
+            elif patch_state == "disabled":
+                reason = "Patch rozszerzonego loggera jest wyłączony w ECU. AUTO_LOGIC nie zmieni ECU."
+            elif patch_state in {"partial", "conflict"}:
+                reason = "Stan patcha loggera nie pasuje do zweryfikowanej definicji; połączenie zablokowane."
+            else:
+                reason = "Wykonaj pełny odczyt BIN, aby potwierdzić stan wymaganego patcha loggera."
+        button.setEnabled(ready)
+        button.setText("Połącz i loguj" if ready else "Logger niedostępny")
+        button.setToolTip(reason)
 
     def _toggle_connection(self) -> None:
         if self.live_worker and self.live_worker.isRunning():
             self._stop_live_logger()
             return
         if self.adx_definition is None:
-            QMessageBox.information(self, "Brak profilu loggera", "Wybierz wariant silnika. Aplikacja sama pobierze definicję ADX.")
+            QMessageBox.information(
+                self,
+                "Brak zgodnego profilu loggera",
+                "AUTO_LOGIC dobiera ADX po potwierdzeniu wersji ECU. Wykonaj pełny odczyt BIN, "
+                "aby ustalić firmware. Jeśli dla tej wersji nie ma zweryfikowanego profilu, logger pozostanie zablokowany.",
+            )
             return
-        port_name = self.port_selector.currentData()
-        if not port_name:
-            QMessageBox.information(self, "Brak portu", "Podłącz interfejs K-line/K+DCAN i odśwież listę portów COM.")
+        port_names = self._port_candidates()
+        if not port_names:
+            self._refresh_ports()
+            QMessageBox.information(self, "Brak portu", "Podłącz interfejs K-line/K+DCAN; aplikacja ponownie skanuje porty.")
             return
         if self.ecu_type == EcuType.UNKNOWN:
             QMessageBox.information(self, "Wybierz ECU", "Wybierz MS42 albo MS43 i upewnij się, że ADX jest do niego przeznaczony.")
+            return
+        identity = self.direct_ecu_identity
+        if identity is None or identity.ecu != self.ecu_type.value:
+            QMessageBox.information(
+                self,
+                "Najpierw zidentyfikuj ECU",
+                "Uruchom identyfikację przez DS2. Po odczytaniu wersji software aplikacja sama dobierze zgodny ADX.",
+            )
+            return
+        matched_software = self.detected_firmware_version or identity.software_number
+        expected_adx_version = supported_extended_adx_version(identity.ecu, matched_software)
+        selected_key = self.adx_catalog_selector.currentData()
+        if expected_adx_version is None or not selected_key:
+            QMessageBox.information(
+                self,
+                "Brak zgodnego loggera",
+                "Dla wykrytej wersji software nie ma wbudowanej, potwierdzonej definicji rozszerzonego loggera MS4X.",
+            )
+            return
+        selected_entry = get_catalog_entry(selected_key)
+        if selected_entry.version != expected_adx_version:
+            QMessageBox.warning(
+                self,
+                "Niezgodna wersja loggera",
+                f"Wykryte ECU wymaga ADX {expected_adx_version}; aktualny profil to {selected_entry.version}.",
+            )
+            return
+        patch_state = self._verified_logger_patch_state()
+        if patch_state != "enabled":
+            if patch_state == "disabled":
+                detail = "Ostatni pełny odczyt pokazuje, że patch DS2 Logging Feature Enhancement jest wyłączony."
+            elif patch_state in {"partial", "conflict"}:
+                detail = "Odczytane bajty patcha loggera są częściowe albo nie pasują do oficjalnej definicji."
+            else:
+                detail = "Brakuje pełnego odczytu BIN z dokładnym profilem patcha."
+            QMessageBox.information(
+                self,
+                "Logger rozszerzony niedostępny",
+                detail + " AUTO_LOGIC nie wyśle komendy loggera ani nie zapisze patcha do ECU.",
+            )
             return
         answer = QMessageBox.question(
             self,
             "Rozpocząć odczyt DS2?",
             "AUTO_LOGIC wyśle wyłącznie ramki z makr connect/monitor/disconnect w wybranym ADX.\n\n"
-            f"ECU: {self.ecu_type.value}\nPort: {port_name}\nADX: {self.adx_definition.path.name}\n"
+            f"ECU: {self.ecu_type.value}\nPorty do automatycznego sprawdzenia: {', '.join(port_names)}\n"
+            f"ADX: {self.adx_definition.path.name}\n"
             f"Connect: {self.adx_definition.connect.request.data.hex(' ').upper()}\n"
             f"Monitor: {self.adx_definition.monitor.request.data.hex(' ').upper()}\n\n"
-            "Potwierdź, że ADX pasuje do sterownika i jego wersji software.",
+            "Wersja ADX oraz patch w odczytanym BIN zostały sprawdzone. Rozpocząć odczyt parametrów?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self.live_worker = LiveLoggerWorker(self.adx_definition, port_name, self.ecu_type.value, self)
+        self.live_worker = LiveLoggerWorker(self.adx_definition, port_names, self.ecu_type.value, self)
         self.live_worker.sample_ready.connect(self._on_live_sample)
         self.live_worker.status_changed.connect(self._on_live_status)
         self.live_worker.failed.connect(self._on_live_error)
+        self.live_worker.port_selected.connect(self._set_detected_port)
         self.live_worker.finished.connect(self._on_worker_finished)
         self.connect_button.setText("Rozłącz")
         self.live_worker.start()
@@ -1755,34 +2327,140 @@ class MainWindow(QMainWindow):
 
     def _refresh_quickmods(self) -> None:
         states = self.quickmods.switches()
-        self.quickmods_table.setRowCount(len(states))
-        for row, state in enumerate(states):
-            current_desc = state.selected_option.description if state.selected_option else "Wartość nieopisana w XDF"
-            self._set_table_item(self.quickmods_table, row, 0, state.constant.title)
-            self._set_table_item(
-                self.quickmods_table,
-                row,
-                1,
-                f"{state.raw_value} · {current_desc}" if current_desc else str(state.raw_value),
+        while self.quickmods_cards_layout.count():
+            item = self.quickmods_cards_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        for index, state in enumerate(states):
+            constant = state.constant
+            key = constant.title.casefold()
+            title_text = _QUICKMOD_TITLES_PL.get(key, key.replace("c_conf_", "").replace("_", " ").capitalize())
+            card = QFrame()
+            card.setObjectName("surface")
+            card.setToolTip(constant.description or "Opis źródłowy XDF.")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(15, 13, 15, 13)
+            card_layout.setSpacing(8)
+
+            title = QLabel(title_text)
+            title.setObjectName("cardHeading")
+            title.setWordWrap(True)
+            card_layout.addWidget(title)
+
+            description = QLabel(_QUICKMOD_DESCRIPTIONS_PL.get(key, "Ustawienie odczytane z dopasowanego XDF."))
+            description.setObjectName("mutedLabel")
+            description.setWordWrap(True)
+            card_layout.addWidget(description)
+
+            control_row = QHBoxLayout()
+            control_row.setSpacing(10)
+            choices = {choice.raw_value: choice.description for choice in constant.choices}
+            translated = _QUICKMOD_OPTIONS_PL.get(key, {})
+            choice_text = lambda raw: translated.get(raw) or choices.get(raw) or f"Wartość {raw}"
+            use_switch = set(choices) == {0, 1}
+            current = QLabel()
+            current.setObjectName("cardValue")
+            if use_switch:
+                if key in _QUICKMOD_BOOLEAN_KEYS:
+                    current.setText("Włączone" if state.raw_value == 1 else "Wyłączone")
+                else:
+                    current.setText(choice_text(state.raw_value))
+                current.setToolTip(choice_text(state.raw_value))
+                toggle = ToggleSwitch()
+                toggle.setChecked(state.raw_value == 1)
+                toggle.setAccessibleName(f"{title_text}: {'włączone' if state.raw_value == 1 else 'wyłączone'}")
+                toggle.toggled.connect(
+                    lambda enabled, name=constant.title: self._apply_quickmod_selection(name, 1 if enabled else 0)
+                )
+                control_row.addWidget(current, 1)
+                control_row.addWidget(toggle)
+            else:
+                current.setText(f"Bieżące ustawienie: {choice_text(state.raw_value)}")
+                current.setWordWrap(True)
+                selector = QComboBox()
+                selector.setMinimumWidth(250)
+                for choice in constant.choices:
+                    selector.addItem(f"{choice_text(choice.raw_value)}", choice.raw_value)
+                selected_index = selector.findData(state.raw_value)
+                if selected_index < 0:
+                    selector.insertItem(0, f"Nieopisana wartość: {state.raw_value}", state.raw_value)
+                    selected_index = 0
+                selector.setCurrentIndex(selected_index)
+                selector.currentIndexChanged.connect(
+                    lambda _index, name=constant.title, control=selector: self._apply_quickmod_selection(
+                        name, int(control.currentData())
+                    )
+                )
+                control_row.addWidget(current, 1)
+                control_row.addWidget(selector, 2)
+            card_layout.addLayout(control_row)
+            self.quickmods_cards_layout.addWidget(card, index // 2, index % 2)
+
+        ews_card = QFrame()
+        ews_card.setObjectName("infoBanner")
+        ews_layout = QVBoxLayout(ews_card)
+        ews_layout.setContentsMargins(15, 13, 15, 13)
+        ews_title = QLabel("EWS / immobilizer · zgodność zależna od firmware")
+        ews_title.setObjectName("cardHeading")
+        ews_text = QLabel()
+        ews_text.setWordWrap(True)
+        ews_layout.addWidget(ews_title)
+        ews_layout.addWidget(ews_text)
+        ews_patch = next(
+            (
+                patch
+                for patch in self.quickmods.patches
+                if patch.title.casefold() == "[patch] immobilizer bypass"
+            ),
+            None,
+        )
+        if ews_patch is not None and self.quickmods.ready:
+            patch_state = self.quickmods.patch_status(ews_patch.title)
+            patch_source = (
+                self.quickmods.patch_definition.title
+                if self.quickmods.patch_definition is not None
+                else "oficjalnego XDF MS4X"
             )
-            combo = QComboBox()
-            combo.setMinimumWidth(280)
-            if state.selected_option is None:
-                combo.addItem(f"Bieżąca wartość: {state.raw_value} (brak opisu)", state.raw_value)
-            for choice in state.constant.choices:
-                combo.addItem(f"{choice.raw_value} · {choice.description}", choice.raw_value)
-            index = combo.findData(state.raw_value)
-            combo.setCurrentIndex(max(0, index))
-            combo.currentIndexChanged.connect(
-                lambda _index, key=state.constant.title, control=combo: self._apply_quickmod_selection(key, control)
+            ews_text.setText(
+                f"Patch pochodzi z {patch_source} i został dobrany do rozpoznanego firmware. "
+                "Włączenie wyłącza kontrolę immobilizera EWS. Tylko do testów stanowiskowych "
+                "lub zamkniętego toru; nie do jazdy drogowej. Zmiana trafia wyłącznie do lokalnej kopii BIN."
             )
-            self.quickmods_table.setCellWidget(row, 2, combo)
-            description = state.constant.description or "Opis w XDF nie został podany."
-            self._set_table_item(self.quickmods_table, row, 3, description)
-            self.quickmods_table.item(row, 3).setToolTip(description)
+            patch_state_label = QLabel()
+            patch_state_label.setObjectName("cardValue")
+            patch_switch = ToggleSwitch()
+            patch_switch.setChecked(patch_state == "enabled")
+            if patch_state == "enabled":
+                patch_state_label.setText("EWS wyłączony w kopii BIN")
+            elif patch_state == "disabled":
+                patch_state_label.setText("EWS pozostaje aktywny")
+            else:
+                patch_state_label.setText("Konflikt bajtów patcha · zmiana zablokowana")
+                patch_switch.setEnabled(False)
+            patch_switch.setAccessibleName("Lokalny patch obejścia immobilizera EWS dla MS43 430069")
+            patch_switch.toggled.connect(self._apply_ews_patch)
+            ews_controls = QHBoxLayout()
+            ews_controls.addWidget(patch_state_label, 1)
+            ews_controls.addWidget(patch_switch)
+            ews_layout.addLayout(ews_controls)
+        else:
+            ews_text.setText(
+                "Przełącznik EWS pojawia się wyłącznie przy pełnym BIN i dokładnym firmware, dla którego "
+                "istnieje zgodna patchlista: MS42 0110C6 albo MS43 430069. Starsze MS43 (0037–0066) "
+                "mają własne XDF-y Quick Mods, ale oficjalna lista patchy MS43 nie jest z nimi zgodna."
+            )
+        ews_row = len(states) // 2 + (1 if len(states) % 2 else 0)
+        self.quickmods_cards_layout.addWidget(ews_card, ews_row, 0, 1, 2)
         if states:
+            switch_count = sum(
+                1 for state in states if {choice.raw_value for choice in state.constant.choices} == {0, 1}
+            )
+            choice_count = len(states) - switch_count
             self.quickmods_summary.setText(
-                f"{len(states)} przełączników z XDF · {len(self.quickmods.edits)} lokalnych zmian"
+                f"{switch_count} przełączników · {choice_count} konfiguracji wielowariantowych · "
+                f"{len(self.quickmods.edits)} lokalnych zmian"
             )
         elif self.quickmods.ready:
             self.quickmods_summary.setText("W XDF nie znaleziono stałych c_conf_* z opisanymi wartościami.")
@@ -1790,16 +2468,34 @@ class MainWindow(QMainWindow):
             self.quickmods_summary.setText("Wczytaj BIN albo wykonaj odczyt ECU; XDF dobierze się automatycznie.")
         self._refresh_flasher_summary()
 
-    def _apply_quickmod_selection(self, key: str, control: QComboBox) -> None:
-        value = control.currentData()
-        if value is None:
-            return
+    def _apply_quickmod_selection(self, key: str, value: int) -> None:
         try:
             self.quickmods.apply_switch(key, int(value))
         except ValueError as error:
             QMessageBox.warning(self, "Zmiana zablokowana", str(error))
             self._refresh_quickmods()
             return
+        self._refresh_quickmods()
+
+    def _apply_ews_patch(self, enabled: bool) -> None:
+        if enabled:
+            answer = QMessageBox.question(
+                self,
+                "Wyłączyć immobilizer EWS w kopii BIN?",
+                "Ten patch wyłącza kontrolę immobilizera EWS. Może umożliwić uruchomienie silnika bez "
+                "autoryzowanego klucza i zmienia lokalny obraz BIN. Nie jest wysyłany do ECU.\n\n"
+                "Włączaj go wyłącznie w legalnym teście stanowiskowym lub na zamkniętym torze. "
+                "Czy zastosować patch do roboczej kopii BIN?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._refresh_quickmods()
+                return
+        try:
+            self.quickmods.apply_patch("[PATCH] Immobilizer Bypass", enabled)
+        except ValueError as error:
+            QMessageBox.warning(self, "Patch EWS zablokowany", str(error))
         self._refresh_quickmods()
 
     def _reset_quickmods(self) -> None:
@@ -1844,17 +2540,46 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
             overwrite = True
+        image = self.quickmods.current_image()
+        assert image is not None
+        correction = None
+        checksum_report: dict[str, object] | None = None
+        identity = self.direct_ecu_identity
+        is_direct_image = identity is not None and source == self.direct_read_bin_path
         try:
-            target = self.quickmods.save_copy(path, overwrite=overwrite)
+            correction = correct_checksums(image, ecu=identity.ecu if is_direct_image else None)
+            checksum_report = {
+                "ecu": correction.after.ecu,
+                "firmware": correction.after.firmware,
+                "verified_after": correction.after.valid,
+                "changed_offsets": [f"0x{offset:X}" for offset in correction.changed_offsets],
+                "ecu_write_performed": False,
+            }
+        except ChecksumError as error:
+            checksum_report = {"corrected": False, "reason": str(error), "ecu_write_performed": False}
+        try:
+            target = self.quickmods.save_copy(
+                path,
+                overwrite=overwrite,
+                image_override=correction.image if correction else None,
+                checksum_report=checksum_report,
+            )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "Nie można zapisać kopii BIN", str(error))
             return
         self._refresh_flasher_summary()
+        if correction:
+            details = (
+                f"Checksum {correction.after.ecu} {correction.after.firmware} zostały automatycznie przeliczone "
+                f"i sprawdzone ({len(correction.after.entries)} pól)."
+            )
+        else:
+            details = f"Checksum nie zostały zmienione: {checksum_report['reason'] if checksum_report else 'brak danych'}."
         QMessageBox.information(
             self,
             "Kopia BIN zapisana",
-            f"Zapisano lokalny plik:\n{target}\n\n"
-            "AUTO_LOGIC nie zapisał danych do ECU. Checksum tej kopii nie jest obecnie korygowany przez aplikację.",
+            f"Zapisano lokalny plik:\n{target}\n\n{details}\n"
+            "Oryginał pozostał bez zmian. AUTO_LOGIC nie wysłał danych do ECU.",
         )
 
     def _refresh_flasher_summary(self, image: bytes | None = None) -> None:
@@ -1864,6 +2589,7 @@ class MainWindow(QMainWindow):
             self.flash_hash_value.setText("—")
             self.flash_xdf_value.setText("Brak XDF")
             self.flash_match_value.setText("Wczytaj BIN lub wykonaj odczyt ECU.")
+            self.flash_checksum_value.setText("Wczytaj pełny BIN 512 KiB, aby sprawdzić obsługiwany profil.")
             return
         path = self.quickmods.bin_path
         self.flash_file_value.setText(str(path))
@@ -1884,6 +2610,99 @@ class MainWindow(QMainWindow):
             self.flash_match_value.setText(
                 f"Niezgodność: BIN {self.quickmods.image_size:,} B; XDF {definition.expected_size:,} B."
             )
+        self._refresh_checksum_summary(image)
+
+    def _refresh_checksum_summary(self, image: bytes | None = None) -> None:
+        current = image if image is not None else self.quickmods.current_image()
+        if current is None:
+            self.flash_checksum_value.setText("Wczytaj pełny BIN 512 KiB, aby sprawdzić obsługiwany profil.")
+            return
+        identity = self.direct_ecu_identity
+        is_direct_image = identity is not None and self.quickmods.bin_path == self.direct_read_bin_path
+        report = inspect_checksums(
+            current,
+            ecu=identity.ecu if is_direct_image else None,
+        )
+        if not report.supported:
+            self.flash_checksum_value.setText(f"Korekta niedostępna: {report.reason}")
+            return
+        failed = sum(not entry.valid for entry in report.entries)
+        if failed:
+            self.flash_checksum_value.setText(
+                f"{report.ecu} {report.firmware}: {failed}/{len(report.entries)} kontrolowanych pól wymaga korekty. "
+                "Boot checksum nie jest zmieniany; zapis ECU jest wyłączony."
+            )
+        else:
+            self.flash_checksum_value.setText(
+                f"{report.ecu} {report.firmware}: {len(report.entries)} kontrolowanych pól jest poprawnych. "
+                "Boot checksum nie jest zmieniany; zapis ECU jest wyłączony."
+            )
+
+    def _correct_checksum_copy(self) -> None:
+        image = self.quickmods.current_image()
+        source = self.quickmods.bin_path
+        if image is None or source is None:
+            QMessageBox.information(self, "Brak BIN", "Najpierw wykonaj pełny odczyt ECU albo wczytaj lokalny BIN.")
+            return
+        identity = self.direct_ecu_identity
+        is_direct_image = identity is not None and source == self.direct_read_bin_path
+        try:
+            correction = correct_checksums(
+                image,
+                ecu=identity.ecu if is_direct_image else None,
+                software_number=identity.software_number if is_direct_image else None,
+            )
+        except ChecksumError as error:
+            QMessageBox.information(self, "Checksum niedostępny", str(error))
+            return
+        default = str(source.with_name(source.stem + "_CHECKSUM_OK.bin"))
+        path, _ = QFileDialog.getSaveFileName(self, "Zapis poprawionej kopii BIN", default, "Pliki BIN (*.bin)")
+        if not path:
+            return
+        target_path = Path(path).resolve()
+        if target_path == source.resolve():
+            QMessageBox.warning(self, "Oryginał chroniony", "Wybierz nową nazwę. Plik źródłowy nie zostanie nadpisany.")
+            return
+        if target_path.exists():
+            QMessageBox.warning(self, "Plik już istnieje", "Wybierz nową nazwę kopii, aby zachować istniejący plik.")
+            return
+        checksum_report = {
+            "ecu": correction.after.ecu,
+            "firmware": correction.after.firmware,
+            "fields": [
+                {
+                    "name": entry.name,
+                    "offset": f"0x{entry.offset:X}",
+                    "before": entry.stored,
+                    "calculated": entry.calculated,
+                    "valid_before": entry.valid,
+                }
+                for entry in correction.before.entries
+            ],
+            "changed_offsets": [f"0x{offset:X}" for offset in correction.changed_offsets],
+            "verified_after": correction.after.valid,
+            "ecu_write_performed": False,
+        }
+        try:
+            target = self.quickmods.save_copy(
+                target_path,
+                image_override=correction.image,
+                checksum_report=checksum_report,
+            )
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(self, "Nie można zapisać kopii BIN", str(error))
+            return
+        self.statusBar().showMessage(
+            f"Checksum {correction.after.ecu} {correction.after.firmware} zweryfikowany; kopia zapisana."
+        )
+        QMessageBox.information(
+            self,
+            "Poprawiona kopia zapisana",
+            f"Zapisano nową kopię: {target}\n\n"
+            f"Zweryfikowano {len(correction.after.entries)} pól checksum. "
+            f"Zmienione bajty: {len(correction.changed_offsets)}. Oryginał pozostał bez zmian. "
+            "Do ECU nie wysłano żadnych danych.",
+        )
 
     def _open_docs(self, key: str) -> None:
         QDesktopServices.openUrl(QUrl(MS4X_PAGES[key]))

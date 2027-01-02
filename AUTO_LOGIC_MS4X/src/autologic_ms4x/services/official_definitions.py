@@ -17,6 +17,16 @@ MS43_XDF_FILES = {
     "430066": "Siemens_MS43_MS430066_ENG_512K_v1.16.xdf",
     "430069": "Siemens_MS43_MS430069_ENG_512K_v1.16.xdf",
 }
+MS43_PATCHLIST_FILES = {
+    "430069": "Siemens_MS43_MS430069_Community_Patchlist_v2.9.2.xdf",
+}
+MS42_PATCHLIST_FILES = {
+    # The official MS4X wiki explicitly lists this patchlist for 0110C6 and
+    # 0110C7. Quick Mods still needs a matching full XDF, which is bundled for
+    # 0110C6 only; patch bytes are independently checked before use.
+    "0110C6": "Siemens_MS42_0110C6_Community_Patchlist_v1.7.1.xdf",
+    "0110C7": "Siemens_MS42_0110C6_Community_Patchlist_v1.7.1.xdf",
+}
 
 
 def detect_firmware_version(
@@ -46,6 +56,18 @@ def detect_firmware_version(
     return version if version in MS43_XDF_FILES else None
 
 
+def detect_identity_firmware(ecu: str, software_number: str | None) -> str | None:
+    """Return a bundled XDF version from an exact DS2 software identifier.
+
+    This is an early candidate only; the full BIN marker is checked again after
+    a read before Quick Mods is enabled for that image.
+    """
+    normalized = "".join(char for char in (software_number or "").upper() if char.isalnum())
+    mapping = MS42_XDF_FILES if ecu == "MS42" else MS43_XDF_FILES if ecu == "MS43" else {}
+    matches = [version for version in mapping if version in normalized]
+    return matches[0] if len(matches) == 1 else None
+
+
 def bundled_xdf_path(ecu: str, version: str | None) -> Path | None:
     if ecu == "MS42":
         file_name = MS42_XDF_FILES.get(version or "")
@@ -53,6 +75,15 @@ def bundled_xdf_path(ecu: str, version: str | None) -> Path | None:
         file_name = MS43_XDF_FILES.get(version or "")
     else:
         file_name = None
+    if file_name is None:
+        return None
+    path = Path(__file__).parent.parent / "assets" / "definitions" / file_name
+    return path if path.is_file() else None
+
+
+def bundled_patchlist_path(ecu: str, version: str | None) -> Path | None:
+    mapping = MS42_PATCHLIST_FILES if ecu == "MS42" else MS43_PATCHLIST_FILES if ecu == "MS43" else {}
+    file_name = mapping.get(version or "")
     if file_name is None:
         return None
     path = Path(__file__).parent.parent / "assets" / "definitions" / file_name

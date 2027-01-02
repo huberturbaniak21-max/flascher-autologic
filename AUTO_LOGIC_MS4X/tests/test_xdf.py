@@ -18,6 +18,12 @@ XDF = """<?xml version="1.0"?>
     <EMBEDDEDDATA mmedaddress="0x2" mmedelementsizebits="8" mmedtypeflags="0x02" />
     <MATH equation="X"><VAR id="X" /></MATH>
   </XDFCONSTANT>
+  <XDFPATCH uniqueid="0xB1">
+    <title>[PATCH] Test patch</title>
+    <description>Local test patch</description>
+    <XDFPATCHENTRY name="first" address="0x18" datasize="0x2" patchdata="AABB" basedata="0102" />
+    <XDFPATCHENTRY name="second" address="0x1A" datasize="0x1" patchdata="CC" basedata="03" />
+  </XDFPATCH>
 </XDFFORMAT>
 """
 
@@ -87,3 +93,72 @@ def test_xdf_rejects_mismatched_bin_size(tmp_path):
         assert "Rozmiar BIN nie pasuje" in str(error)
     else:
         raise AssertionError("A BIN with the wrong size must be rejected")
+
+
+def test_xdf_parses_patch_bytes_and_known_base_bytes(tmp_path):
+    definition = load_xdf(write_xdf(tmp_path))
+
+    assert len(definition.patches) == 1
+    patch = definition.patches[0]
+    assert patch.title == "[PATCH] Test patch"
+    assert [(entry.address, entry.patch_data, entry.base_data) for entry in patch.entries] == [
+        (0x18, b"\xAA\xBB", b"\x01\x02"),
+        (0x1A, b"\xCC", b"\x03"),
+    ]
+
+
+def test_patch_changes_only_working_copy_and_can_be_reversed(tmp_path):
+    source = tmp_path / "original.bin"
+    original = bytearray(0x20)
+    original[0x18:0x1A] = b"\x01\x02"
+    original[0x1A] = 0x03
+    source.write_bytes(original)
+
+    workspace = QuickModsWorkspace()
+    workspace.load_bin(source)
+    definition_path = write_xdf(tmp_path)
+    workspace.load_definition(definition_path)
+    workspace.load_patch_definition(definition_path)
+
+    assert workspace.patch_status("[PATCH] Test patch") == "disabled"
+    assert workspace.apply_patch("[PATCH] Test patch", True) == "enabled"
+    assert workspace.current_image()[0x18:0x1B] == b"\xAA\xBB\xCC"
+    assert workspace.apply_patch("[PATCH] Test patch", False) == "disabled"
+    assert workspace.current_image() == bytes(original)
+    assert source.read_bytes() == bytes(original)
+
+
+def test_conflicting_patch_is_rejected_without_partial_changes(tmp_path):
+    source = tmp_path / "conflict.bin"
+    image = bytearray(0x20)
+    image[0x18:0x1A] = b"\x01\x02"
+    image[0x1A] = 0x99
+    source.write_bytes(image)
+
+    workspace = QuickModsWorkspace()
+    workspace.load_bin(source)
+    definition_path = write_xdf(tmp_path)
+    workspace.load_definition(definition_path)
+    workspace.load_patch_definition(definition_path)
+
+    try:
+        workspace.apply_patch("[PATCH] Test patch", True)
+    except ValueError as error:
+        assert "częściowo zmienione" in str(error)
+    else:
+        raise AssertionError("A patch with conflicting base bytes must be blocked")
+    assert workspace.current_image() == bytes(image)
+
+
+def test_loading_a_different_main_xdf_drops_the_old_patchlist(tmp_path):
+    source = tmp_path / "original.bin"
+    source.write_bytes(bytes(0x20))
+    definition_path = write_xdf(tmp_path)
+    workspace = QuickModsWorkspace()
+    workspace.load_bin(source)
+    workspace.load_definition(definition_path)
+    workspace.load_patch_definition(definition_path)
+
+    workspace.load_definition(definition_path)
+
+    assert workspace.patch_definition is None

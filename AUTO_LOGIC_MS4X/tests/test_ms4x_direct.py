@@ -1,4 +1,5 @@
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,8 +11,9 @@ from autologic_ms4x.services.ms4x_direct import (
     build_frame,
     validate_frame,
 )
+from autologic_ms4x.services.direct_read_worker import DtcReadWorker
 from autologic_ms4x.services.official_definitions import detect_firmware_version
-from autologic_ms4x.services.official_definitions import bundled_xdf_path
+from autologic_ms4x.services.official_definitions import bundled_xdf_path, detect_identity_firmware
 from autologic_ms4x.services.quickmods import QuickModsWorkspace
 
 
@@ -60,6 +62,9 @@ class FakeSerial:
             response_payload = b"\xA0" + data
         elif command == 0x91:
             response_payload = b"\xA0"
+        elif command == 0x04:
+            assert payload == b"\x04\x01"
+            response_payload = bytes.fromhex("A0 12 0B B1 01 28 49 12")
         else:
             raise AssertionError(f"Unexpected command 0x{command:02X}")
         response = build_frame(0x12, response_payload)
@@ -115,6 +120,91 @@ def test_direct_session_identifies_and_reads_ms43_layout(monkeypatch):
         assert result.image[0xC000:0x10000] == b"\xFF" * 0x4000
         assert result.image[0x10000] == 0
         assert result.image[0x70000] == 0
+        assert session.baudrate == 9600
+    finally:
+        session.close()
+
+
+def test_dtc_read_sends_only_documented_request_and_returns_raw_payload(monkeypatch):
+    monkeypatch.setattr(ms4x_direct.time, "sleep", lambda _delay: None)
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
+    session.connect()
+    try:
+        identity = session.identify()
+        assert identity.ecu == "MS43"
+        assert session.read_dtc_raw() == bytes.fromhex("12 0B B1 01 28 49 12")
+    finally:
+        session.close()
+
+
+def test_dtc_request_rejects_every_non_read_subcommand():
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
+    with pytest.raises(ValueError, match="tylko potwierdzona komenda odczytu DTC"):
+        session._request(b"\x04\x02")
+
+
+def test_dtc_worker_blocks_ms42_before_sending_dtc_request():
+    calls = []
+
+    class IdentifiedMs42Session:
+        def __init__(self, _port):
+            pass
+
+        def connect(self):
+            calls.append("connect")
+
+        def identify(self):
+            return SimpleNamespace(ecu="MS42")
+
+        def read_dtc_raw(self):
+            calls.append("read_dtc_raw")
+            raise AssertionError("MS42 DTC request should remain blocked")
+
+        def close(self):
+            calls.append("close")
+
+    failures = []
+    worker = DtcReadWorker("COM_TEST", session_factory=IdentifiedMs42Session)
+    worker.failed.connect(failures.append)
+    worker.run()
+
+    assert calls == ["connect", "close"]
+    assert failures and "tylko dla MS43" in failures[0]
+
+
+def test_identification_retries_documented_baud_and_restores_default(monkeypatch):
+    monkeypatch.setattr(ms4x_direct.time, "sleep", lambda _delay: None)
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
+    session.connect()
+    original_exchange = session._exchange
+    requests = []
+
+    def ecu_at_38400_only(payload, *, timeout):
+        requests.append((session.baudrate, payload[0]))
+        if payload[0] != 0x91 and session.baudrate != 38400:
+            raise TimeoutError("Timeout podczas odczytu nagłówka DS2.")
+        return original_exchange(payload, timeout=timeout)
+
+    session._exchange = ecu_at_38400_only
+    try:
+        identity = session.identify()
+        assert identity.ecu == "MS43"
+        assert (38400, 0x00) in requests
+        assert (38400, 0x91) in requests
+        assert session.baudrate == 9600
+    finally:
+        session.close()
+
+
+def test_cancelled_full_read_still_attempts_default_baud_restore(monkeypatch):
+    monkeypatch.setattr(ms4x_direct.time, "sleep", lambda _delay: None)
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
+    session.connect()
+    try:
+        identity = session.identify()
+        with pytest.raises(ms4x_direct.ReadCancelled):
+            session.read_full(identity, is_cancelled=lambda: True)
+        assert session.baudrate == 9600
     finally:
         session.close()
 
@@ -143,6 +233,19 @@ def test_read_only_transport_rejects_programming_commands():
         session._request(bytes.fromhex("07 06 00 00 00 00"))
 
 
+def test_identification_timeout_explains_adapter_echo_without_ecu_response():
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
+    session.connect()
+
+    def timeout(*_args, **_kwargs):
+        raise TimeoutError("Timeout podczas odczytu nagłówka DS2.")
+
+    session._exchange = timeout
+    with pytest.raises(Ds2ProtocolError, match="Interfejs USB i port COM działają, ale ECU nie odesłało ramki"):
+        session._request(b"\x00")
+    session.close()
+
+
 def test_ms43_version_matches_official_xdf_version_field():
     image = bytearray(b"\xFF" * 0x80000)
     image[0x70042:0x70048] = b"430069"
@@ -158,6 +261,13 @@ def test_ms42_xdf_requires_identity_reported_0110c6():
     assert detect_firmware_version("MS42", image, software_number="0110C6\x00\x00") == "0110C6"
     assert detect_firmware_version("MS42", image, software_number="0110AD") is None
     assert bundled_xdf_path("MS42", "0110C6") is not None
+
+
+def test_exact_identity_software_ids_can_preload_bundled_xdf_but_part_numbers_cannot():
+    assert detect_identity_firmware("MS43", "7545150A430069\x00") == "430069"
+    assert detect_identity_firmware("MS43", "90015602") is None
+    assert detect_identity_firmware("MS42", "0110C6") == "0110C6"
+    assert detect_identity_firmware("MS42", "0110AD") is None
 
 
 def test_bundled_ms43_430069_xdf_loads_with_expected_quick_mods(tmp_path):
