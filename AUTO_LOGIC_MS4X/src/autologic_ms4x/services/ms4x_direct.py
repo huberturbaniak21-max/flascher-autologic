@@ -150,11 +150,9 @@ class MS4xReadOnlySession:
         port_name: str,
         *,
         port_factory: Callable[..., serial.Serial] | None = None,
-        fast_init: bool = True,
     ):
         self.port_name = port_name
         self._port_factory = port_factory or serial.Serial
-        self.fast_init = fast_init
         self.port: serial.Serial | None = None
         self.baudrate = 9600
 
@@ -173,7 +171,6 @@ class MS4xReadOnlySession:
         try:
             self.port.dtr = False
             self.port.rts = False
-            self._wake()
         except Exception:
             self.close()
             raise
@@ -248,21 +245,6 @@ class MS4xReadOnlySession:
                         last_percent = percent
 
         return ReadResult(identity=identity, image=bytes(image), read_bytes=total)
-
-    def _wake(self) -> None:
-        if self.port is None or not self.fast_init:
-            return
-        self.port.reset_input_buffer()
-        self.port.dtr = True
-        try:
-            self.port.send_break(duration=0.025)
-            time.sleep(0.025)
-        finally:
-            self.port.dtr = False
-        # The K-line wake can emit KWP key bytes; they are not DS2 data.
-        self.port.read(3)
-        time.sleep(0.025)
-        self.port.reset_input_buffer()
 
     def _switch_baud(self, target_baud: int) -> None:
         if target_baud == self.baudrate:

@@ -6,6 +6,9 @@ from pathlib import Path
 
 
 MS43_VERSION_OFFSET = 0x70042
+MS42_XDF_FILES = {
+    "0110C6": "Siemens_MS42_0110C6_ENG_512K_v1.3.xdf",
+}
 MS43_XDF_FILES = {
     "430037": "Siemens_MS43_MS430037_ENG_512K_v1.16.xdf",
     "430055": "Siemens_MS43_MS430055_ENG_512K_v1.16.xdf",
@@ -16,13 +19,24 @@ MS43_XDF_FILES = {
 }
 
 
-def detect_firmware_version(ecu: str, image: bytes) -> str | None:
-    """Return an OSID only when the exact marker is present at the XDF field.
+def detect_firmware_version(
+    ecu: str, image: bytes, *, software_number: str | None = None
+) -> str | None:
+    """Return only a supported exact firmware identifier.
 
     The six-byte MS43 software version is defined by the official MS4X
-    512 KiB XDFs at base offset 0x70000 plus table offset 0x42.
+    512 KiB XDFs at base offset 0x70000 plus table offset 0x42. MS42 uses
+    the software number reported by the DS2 ECU identity because the bundled
+    MS42 XDF supports only 0110C6.
     """
-    if ecu != "MS43" or len(image) != 0x80000:
+    if len(image) != 0x80000:
+        return None
+    if ecu == "MS42":
+        # MS42 software ID comes from DS2 IDENT. The bundled XDF is published
+        # for 0110C6 only; never infer older variants.
+        normalized = "".join(char for char in (software_number or "").upper() if char.isalnum())
+        return "0110C6" if normalized.startswith("0110C6") else None
+    if ecu != "MS43":
         return None
     marker = image[MS43_VERSION_OFFSET : MS43_VERSION_OFFSET + 6]
     try:
@@ -33,7 +47,13 @@ def detect_firmware_version(ecu: str, image: bytes) -> str | None:
 
 
 def bundled_xdf_path(ecu: str, version: str | None) -> Path | None:
-    if ecu != "MS43" or version not in MS43_XDF_FILES:
+    if ecu == "MS42":
+        file_name = MS42_XDF_FILES.get(version or "")
+    elif ecu == "MS43":
+        file_name = MS43_XDF_FILES.get(version or "")
+    else:
+        file_name = None
+    if file_name is None:
         return None
-    path = Path(__file__).parent.parent / "assets" / "definitions" / MS43_XDF_FILES[version]
+    path = Path(__file__).parent.parent / "assets" / "definitions" / file_name
     return path if path.is_file() else None

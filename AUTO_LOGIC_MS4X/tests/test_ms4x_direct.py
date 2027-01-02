@@ -23,6 +23,7 @@ class FakeSerial:
         self.is_open = True
         self.dtr = False
         self.rts = False
+        self.break_calls = 0
         self.rx = deque()
 
     def reset_input_buffer(self):
@@ -32,6 +33,7 @@ class FakeSerial:
         return None
 
     def send_break(self, duration=0.025):
+        self.break_calls += 1
         return None
 
     def flush(self):
@@ -97,7 +99,7 @@ def test_read_regions_are_specific_to_ms42_and_ms43():
 
 def test_direct_session_identifies_and_reads_ms43_layout(monkeypatch):
     monkeypatch.setattr(ms4x_direct.time, "sleep", lambda _delay: None)
-    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial, fast_init=False)
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
     session.connect()
     try:
         identity = session.identify()
@@ -117,8 +119,26 @@ def test_direct_session_identifies_and_reads_ms43_layout(monkeypatch):
         session.close()
 
 
+def test_default_direct_session_does_not_send_unverified_wake_break(monkeypatch):
+    monkeypatch.setattr(ms4x_direct.time, "sleep", lambda _delay: None)
+    created = []
+
+    def factory(**kwargs):
+        port = FakeSerial(**kwargs)
+        created.append(port)
+        return port
+
+    session = MS4xReadOnlySession("COM_TEST", port_factory=factory)
+    session.connect()
+    try:
+        assert session.identify().ecu == "MS43"
+        assert created[0].break_calls == 0
+    finally:
+        session.close()
+
+
 def test_read_only_transport_rejects_programming_commands():
-    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial, fast_init=False)
+    session = MS4xReadOnlySession("COM_TEST", port_factory=FakeSerial)
     with pytest.raises(ValueError, match="nieodczytową"):
         session._request(bytes.fromhex("07 06 00 00 00 00"))
 
@@ -130,6 +150,14 @@ def test_ms43_version_matches_official_xdf_version_field():
     assert detect_firmware_version("MS42", bytes(image)) is None
     image[0x70042:0x70048] = b"ABCDEF"
     assert detect_firmware_version("MS43", bytes(image)) is None
+
+
+def test_ms42_xdf_requires_identity_reported_0110c6():
+    image = b"\xFF" * 0x80000
+    assert detect_firmware_version("MS42", image) is None
+    assert detect_firmware_version("MS42", image, software_number="0110C6\x00\x00") == "0110C6"
+    assert detect_firmware_version("MS42", image, software_number="0110AD") is None
+    assert bundled_xdf_path("MS42", "0110C6") is not None
 
 
 def test_bundled_ms43_430069_xdf_loads_with_expected_quick_mods(tmp_path):

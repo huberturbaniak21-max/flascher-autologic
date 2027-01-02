@@ -12,6 +12,7 @@ from autologic_ms4x.services.ds2_identity import (
 )
 from autologic_ms4x.services.ms4x_direct import build_frame
 from autologic_ms4x.services import ds2
+from autologic_ms4x.services import direct_read_worker
 
 
 def test_browser_build_identity_request_is_preserved_and_decodes_ms43():
@@ -105,3 +106,85 @@ def test_port_discovery_labels_ftdi_and_serial_number(monkeypatch):
     assert ds2.available_serial_ports() == [
         ("COM9", "FTDI · USB Serial Port (COM9) · VID 0403:PID 6001 · SN A6000001A")
     ]
+
+
+def test_port_candidates_do_not_depend_on_com_number_and_prefer_usb_adapter():
+    ports = [
+        ("COM3", "Bluetooth Serial Port"),
+        ("COM17", "FTDI · USB Serial Port · VID 0403:PID 6001"),
+        ("COM8", "USB-SERIAL CH340"),
+    ]
+
+    assert [name for name, _ in ds2.prioritize_serial_ports(ports)] == ["COM17", "COM8", "COM3"]
+    assert [name for name, _ in ds2.prioritize_serial_ports(ports, selected="COM8")] == [
+        "COM8",
+        "COM17",
+        "COM3",
+    ]
+
+
+def test_auto_identification_tries_discovered_ports_until_ecu_answers(monkeypatch):
+    opened = []
+    closed = []
+    identity = object()
+
+    class FakeSession:
+        def __init__(self, port_name):
+            self.port_name = port_name
+            opened.append(port_name)
+
+        def connect(self):
+            pass
+
+        def identify(self):
+            if self.port_name == "COM3":
+                raise TimeoutError("brak ECU")
+            return identity
+
+        def close(self):
+            closed.append(self.port_name)
+
+    monkeypatch.setattr(direct_read_worker, "MS4xReadOnlySession", FakeSession)
+    worker = direct_read_worker.DirectIdentifyWorker(["COM3", "COM17"])
+    selected = []
+    result = []
+    worker.port_selected.connect(selected.append)
+    worker.completed.connect(result.append)
+
+    worker.run()
+
+    assert opened == ["COM3", "COM17"]
+    assert closed == ["COM3", "COM17"]
+    assert selected == ["COM17"]
+    assert result == [identity]
+
+
+def test_full_read_does_not_probe_other_ports_after_ecu_identity(monkeypatch):
+    opened = []
+
+    class FakeSession:
+        def __init__(self, port_name):
+            self.port_name = port_name
+            opened.append(port_name)
+
+        def connect(self):
+            pass
+
+        def identify(self):
+            return object()
+
+        def read_full(self, *_args, **_kwargs):
+            raise RuntimeError("odczyt przerwany")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(direct_read_worker, "MS4xReadOnlySession", FakeSession)
+    worker = direct_read_worker.DirectReadWorker(["COM17", "COM8"])
+    failures = []
+    worker.failed.connect(failures.append)
+
+    worker.run()
+
+    assert opened == ["COM17"]
+    assert failures == ["Odczyt ECU nie powiódł się przez COM17: odczyt przerwany"]

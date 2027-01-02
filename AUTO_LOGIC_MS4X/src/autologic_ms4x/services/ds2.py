@@ -21,7 +21,31 @@ def available_serial_ports() -> list[tuple[str, str]]:
         if port.serial_number:
             parts.append(f"SN {port.serial_number}")
         result.append((port.device, " · ".join(parts)))
-    return result
+    return prioritize_serial_ports(result)
+
+
+def prioritize_serial_ports(
+    ports: list[tuple[str, str]], selected: str | None = None
+) -> list[tuple[str, str]]:
+    """Order discovered ports by likely USB diagnostic-adapter descriptors.
+
+    Port numbers are deliberately not part of the decision. Unknown USB serial
+    adapters remain available after recognizable FTDI/K+DCAN devices.
+    """
+
+    def rank(item: tuple[str, str]) -> tuple[int, str]:
+        _device, description = item
+        text = description.casefold()
+        if any(token in text for token in ("ftdi", "k+dcan", "k-dcan")):
+            return (0, text)
+        if any(token in text for token in ("usb", "ch340", "cp210", "pl2303")):
+            return (1, text)
+        return (2, text)
+
+    ordered = sorted(ports, key=rank)
+    if selected:
+        ordered.sort(key=lambda item: (item[0] != selected, rank(item)))
+    return ordered
 
 
 class Ds2Session:
